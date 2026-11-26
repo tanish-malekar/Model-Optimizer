@@ -79,17 +79,17 @@ def _managed_tensors(module, include_buffers=True, recurse=False):
                 yield name, tensor
 
 
-def _snapshot_aliased_weights(entered):
+def _snapshot_aliased_weights(entered, retained):
     """Copy backing tensors that live CPU weights can mutate in place."""
     tensors = [
         (hook, name, tensor)
         for mod, hook, _ in entered
         for name, tensor in _managed_tensors(mod, recurse=True)
     ]
+    live = (tensor for mod, _, _ in entered for tensor in chain(mod.parameters(), mod.buffers()))
     live_storages = {
         tensor.untyped_storage().data_ptr()
-        for mod, _, _ in entered
-        for tensor in chain(mod.parameters(), mod.buffers())
+        for tensor in chain(live, retained)
         if tensor.device.type == "cpu" and tensor.layout == torch.strided
     }
     snapshots = {}
@@ -111,7 +111,17 @@ def _snapshot_aliased_weights(entered):
                 tensor.dtype,
             )
             if torch._debug_has_internal_overlap(tensor) != 0:
-                raise ValueError("Accelerate rollback cannot restore overlapping backing views")
+                # TooHard includes ordinary sliced views. Prove disjoint strides without a
+                # full-size offset tensor; ambiguous interleaved layouts remain unsupported.
+                span = 1
+                for stride, size in sorted(zip(tensor.stride(), tensor.shape, strict=True)):
+                    if size <= 1:
+                        continue
+                    if stride < span:
+                        raise ValueError(
+                            "Accelerate rollback cannot restore overlapping or unproven backing views"
+                        )
+                    span += (size - 1) * stride
             if key not in snapshots:
                 snapshots[key] = tensor, tensor.detach().clone()
     return snapshots.values()
@@ -273,7 +283,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
     With ``rollback=True``, the yielded callback also permits a caller to undo a locally successful
     commit after a peer fails. Successful rollback is idempotent; a failed rollback reports its
     error and remains retryable so the caller can finish restoration.
-    CPU tensors sharing live weight storage require host snapshots;
+    CPU tensors sharing live or retained master storage require host snapshots;
+    backing views must have provably disjoint strides (ordinary stepped slices are supported).
     other rollback state holds references and metadata, without copying execution-device weights.
     Only rollback windows refuse mixed meta/resident owners; ordinary windows retain native onload.
     """
@@ -403,7 +414,7 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
                 hook.pre_forward(mod)
             hook.offload = False
         if rollback:
-            snapshots = _snapshot_aliased_weights(entered)
+            snapshots = _snapshot_aliased_weights(entered, (data for _, data in originals.values()))
         ready = True
         yield undo if rollback else None
     except BaseException as exc:

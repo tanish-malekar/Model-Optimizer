@@ -404,14 +404,11 @@ def _test_writeback_root_unwrapped(rank, size, profile_dir):
     shapes = dict.fromkeys(("q_proj", "k_proj", "v_proj", "o_proj"), (2048, 2048))
     shapes.update(gate_proj=(2048, 8192), up_proj=(2048, 8192), down_proj=(8192, 2048))
     options = {"device": torch.device("cuda", rank), "dtype": torch.bfloat16}
-    block = nn.ModuleDict(
-        {
-            name: nn.Linear(in_features, out_features, bias=False, **options)
-            for name, (in_features, out_features) in shapes.items()
-        }
-    )
-    block["input_norm"] = nn.LayerNorm(2048, **options)
-    block["post_norm"] = nn.LayerNorm(2048, **options)
+    block = nn.Module()
+    for name, (in_features, out_features) in shapes.items():
+        block.add_module(name, nn.Linear(in_features, out_features, bias=False, **options))
+    block.add_module("input_norm", nn.LayerNorm(2048, **options))
+    block.add_module("post_norm", nn.LayerNorm(2048, **options))
     parameter_count = len(list(block.parameters()))
     numel = sum(parameter.numel() for parameter in block.parameters())
     fully_shard(block)
