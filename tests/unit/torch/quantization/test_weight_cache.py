@@ -41,7 +41,9 @@ BACKEND_CALLS = []
 
 def _ste_round_backend(inputs, quantizer):
     BACKEND_CALLS.append(quantizer)
-    return inputs + (torch.round(inputs * 8) / 8 - inputs).detach()
+    return (inputs + (torch.round(inputs * 8) / 8 - inputs).detach()) * getattr(
+        quantizer, "_test_master", 1
+    )
 
 
 @pytest.fixture
@@ -154,6 +156,32 @@ def test_weight_cache_contract(ste_round_backend):
     with weight_cache_scope(model) as stats:
         model(torch.randn(4, 16))
     assert stats.misses == 2 and stats.hits == 0
+
+    # Repair masters change independently of the frozen weight and its version.
+    active = _quantized_mlp(backend="ste_round")[0]
+    with torch.no_grad():
+        active.bias.zero_()
+    active.requires_grad_(False)
+    enable_weight_cache(active)
+    quantizer = active.weight_quantizer
+    master = torch.tensor(1.0, requires_grad=True)
+    object.__setattr__(quantizer, "_test_master", master)
+    quantizer._local_repair_active = True
+    source = active._parameters["weight"].detach().clone()
+    inputs = torch.randn(4, 16)
+    BACKEND_CALLS.clear()
+    with weight_cache_scope(active):
+        before = active(inputs)
+        gradient = torch.autograd.grad(before.sum(), master)[0]
+        with torch.no_grad():
+            master.mul_(2)
+        after = active(inputs)
+        assert not torch.equal(before, after)
+        torch.testing.assert_close(after, before * 2, rtol=0, atol=0)
+        torch.testing.assert_close(torch.autograd.grad(after.sum(), master)[0], gradient)
+    assert gradient.isfinite() and gradient.abs() > 0
+    assert sum(q is quantizer for q in BACKEND_CALLS) == 2
+    torch.testing.assert_close(active._parameters["weight"], source, rtol=0, atol=0)
 
 
 def test_enrollment_by_chunk():

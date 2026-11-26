@@ -541,6 +541,18 @@ def _fsdp2_param_groups(module: nn.Module):
     }.values()
 
 
+def _fsdp2_persistent_parameters(module: nn.Module) -> dict[tuple[nn.Module, str], nn.Parameter]:
+    """Map logical registrations to persistent shards without retaining unsharded views."""
+    parameters = {}
+    for group in _fsdp2_param_groups(module):
+        for parameter in group.fsdp_params:
+            info = parameter._module_info
+            parameters[info.module, info.param_name] = parameter.sharded_param
+            for owner, name in zip(info.shared_modules, info.shared_param_names, strict=True):
+                parameters[owner, name] = parameter.sharded_param
+    return parameters
+
+
 # Per FSDP2 unit, the parameters _fsdp2_owned_params found: the weight-access window opens once per
 # quantized module, and a scan walks the unit's whole parameter group.
 _FSDP2_OWNED_PARAMS: "weakref.WeakKeyDictionary[nn.Module, dict[int, weakref.ref]]" = (
@@ -587,6 +599,8 @@ def fsdp2_weight_access_and_writeback_context(
     root_model: nn.Module,
     writeback: bool = True,
     names: "ModuleNames | None" = None,
+    *,
+    rollback: bool = False,
 ):
     """Context manager for FSDP2 weight access and writeback.
 
@@ -597,7 +611,13 @@ def fsdp2_weight_access_and_writeback_context(
     expert-parallel weight ``fully_shard`` was told to ignore, say) stays sharded.
 
     If TP is implemented with DTensor, the weight will be a local tensor of the
-    TP DTensor under this context.
+    TP DTensor under this context. Failed bodies discard local updates; all ranks still
+    redistribute in owner order so peer failure handling can use the process group.
+    ``rollback=False`` keeps the ordinary calibration path: rank-local entry/staging failures
+    are uncoordinated, so callers must terminate the distributed job rather than retry.
+    ``rollback=True`` coordinates local staging failures after completed gathers and before
+    writeback collectives. Coordination-resource allocation or backend collective failures
+    require the owner factory to terminate the distributed job rather than retry.
     """
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
@@ -614,71 +634,148 @@ def fsdp2_weight_access_and_writeback_context(
     originals: dict[str, tuple] = {}
     owned = _fsdp2_owned_params(fsdp_module)
     refreshed = False
-    for name, param in module.named_parameters():
-        if not isinstance(param, torch.distributed.tensor.DTensor):
-            continue
-        if not _fsdp2_owns(owned, param) and not refreshed:
-            # Once per window: nothing here changes a unit's state, and a DTensor FSDP2 does not own
-            # (every expert-parallel weight) misses each time.
-            owned, refreshed = _fsdp2_owned_params(fsdp_module, refresh=True), True
-        if not _fsdp2_owns(owned, param):
-            # Not FSDP's shard: a DTensor FSDP2 does not manage, such as an expert-parallel weight
-            # that fully_shard was told to ignore. Gathering it would hand every rank every expert,
-            # which its module indexes by local expert.
-            continue
-        original_placements = param.placements
-        original_device_mesh = param.device_mesh
-        if fsdp_dim != original_device_mesh.ndim:
-            assert (
-                fsdp_device_mesh.mesh_dim_names == original_device_mesh.mesh_dim_names[:fsdp_dim]
-            ), "FSDP2 mesh should be a slice of DTensor's device mesh."
-        unsharded_dtensor = param.redistribute(
-            placements=[Replicate()] * fsdp_dim + list(original_placements[fsdp_dim:]),
-            device_mesh=original_device_mesh,
-        )
-        unsharded_tensor = unsharded_dtensor.to_local()
-        # cpu_offload: gathered shard is on CPU; mirror to GPU for forward.
-        needs_gpu_copy = unsharded_tensor.device.type == "cpu" and torch.cuda.is_available()
-        gpu_tensor = (
-            unsharded_tensor.to(torch.cuda.current_device()) if needs_gpu_copy else unsharded_tensor
-        )
-        cpu_writeback_tensor = unsharded_tensor if needs_gpu_copy else None
-        originals[name] = (
-            param,
-            unsharded_dtensor,
-            original_placements,
-            original_device_mesh,
-            cpu_writeback_tensor,
-            gpu_tensor,
-        )
-        _set_parameter(module, name, nn.Parameter(gpu_tensor))
+    ready = propagating = False
+    error = None
+
+    failure_flag = (
+        torch.zeros((), dtype=torch.int32, device=fsdp_device_mesh.device_type)
+        if rollback
+        else None
+    )
+
+    def synchronize_staging_error(local_error):
+        if failure_flag is not None:
+            failure_flag.fill_(local_error is not None)
+            for dimension in range(fsdp_dim):
+                torch.distributed.all_reduce(
+                    failure_flag,
+                    op=torch.distributed.ReduceOp.MAX,
+                    group=fsdp_device_mesh.get_group(dimension),
+                )
+            if failure_flag.item() and local_error is None:
+                local_error = RuntimeError("FSDP2 weight-access staging failed on another rank")
+        if local_error is not None:
+            raise local_error
+
+    def record_error(exc):
+        nonlocal error
+        if error is None:
+            error = exc
+        elif exc is not error:
+            error.add_note(f"FSDP2 weight-access cleanup also failed: {exc!r}")
 
     try:
+        for name, param in module.named_parameters():
+            if not isinstance(param, torch.distributed.tensor.DTensor):
+                continue
+            if not _fsdp2_owns(owned, param) and not refreshed:
+                # Once per window: unmanaged expert weights miss the same kept set.
+                owned, refreshed = _fsdp2_owned_params(fsdp_module, refresh=True), True
+            if not _fsdp2_owns(owned, param):
+                continue
+            original_placements = param.placements
+            original_device_mesh = param.device_mesh
+            if fsdp_dim != original_device_mesh.ndim:
+                assert (
+                    fsdp_device_mesh.mesh_dim_names
+                    == original_device_mesh.mesh_dim_names[:fsdp_dim]
+                ), "FSDP2 mesh should be a slice of DTensor's device mesh."
+            staging_error = None
+            try:
+                unsharded_dtensor = param.redistribute(
+                    placements=[Replicate()] * fsdp_dim + list(original_placements[fsdp_dim:]),
+                    device_mesh=original_device_mesh,
+                )
+                unsharded_tensor = unsharded_dtensor.to_local()
+                # Singleton/replicated gathers can alias the persistent shard: isolate body edits.
+                if (
+                    unsharded_tensor.untyped_storage().data_ptr()
+                    == param.to_local().untyped_storage().data_ptr()
+                ):
+                    unsharded_dtensor = unsharded_dtensor.clone()
+                    unsharded_tensor = unsharded_dtensor.to_local()
+                # CPU offload gathers on the host; mirror to the execution device for forward.
+                needs_gpu_copy = unsharded_tensor.device.type == "cpu" and torch.cuda.is_available()
+                gpu_tensor = (
+                    unsharded_tensor.to(torch.cuda.current_device())
+                    if needs_gpu_copy
+                    else unsharded_tensor
+                )
+                cpu_writeback_tensor = unsharded_tensor if needs_gpu_copy else None
+                originals[name] = (
+                    param,
+                    unsharded_dtensor,
+                    original_placements,
+                    original_device_mesh,
+                    cpu_writeback_tensor,
+                    gpu_tensor,
+                )
+                _set_parameter(
+                    module, name, nn.Parameter(gpu_tensor, requires_grad=param.requires_grad)
+                )
+            except BaseException as exc:
+                staging_error = exc
+            synchronize_staging_error(staging_error)
+        ready = True
         yield
+    except BaseException as exc:
+        error, propagating = exc, True
+        raise
     finally:
-        # Write back and restore original DTensor parameters. Runs on both success
-        # and exception so the module never lingers with the temporary local params.
-        for name, (
-            original_param,
-            unsharded_dtensor,
-            original_placements,
-            original_device_mesh,
-            cpu_writeback_tensor,
-            gpu_tensor,
-        ) in originals.items():
-            if cpu_writeback_tensor is not None:
-                cpu_writeback_tensor.data.copy_(gpu_tensor.data.to(cpu_writeback_tensor.device))
-            original_param.to_local().data.copy_(
-                unsharded_dtensor.redistribute(
-                    placements=original_placements, device_mesh=original_device_mesh
-                ).to_local()
-            )
-            _set_parameter(module, name, original_param)
+        if ready:
+            # Attempt each writeback in owner order, even after a local failure.
+            for (
+                original_param,
+                unsharded_dtensor,
+                original_placements,
+                original_device_mesh,
+                cpu_writeback_tensor,
+                gpu_tensor,
+            ) in originals.values():
+                try:
+                    staging_error = error if rollback else None
+                    if (
+                        staging_error is None
+                        and cpu_writeback_tensor is not None
+                        and not propagating
+                    ):
+                        try:
+                            cpu_writeback_tensor.data.copy_(
+                                gpu_tensor.data.to(cpu_writeback_tensor.device)
+                            )
+                        except BaseException as exc:
+                            staging_error = exc
+                    synchronize_staging_error(staging_error)
+                    # A peer may have succeeded: keep collectives symmetric on body failure.
+                    shard = unsharded_dtensor.redistribute(
+                        placements=original_placements, device_mesh=original_device_mesh
+                    ).to_local()
+                    if not propagating:
+                        original_param.to_local().data.copy_(shard)
+                except BaseException as exc:
+                    record_error(exc)
+        # Entry failures never publish partial temporaries. Every registration is restored
+        # independently of entry, body, and repartitioning failures.
+        for name, original in originals.items():
+            try:
+                _set_parameter(module, name, original[0])
+            except BaseException as exc:
+                record_error(exc)
+        originals.clear()
+        original = unsharded_dtensor = unsharded_tensor = cpu_writeback_tensor = gpu_tensor = None
+        shard = None
+        if error is not None and not propagating:
+            raise error
 
 
 @contextmanager
 def enable_weight_access_and_writeback(
-    module, root_model, names: "ModuleNames | None" = None, writeback: bool = True
+    module,
+    root_model,
+    names: "ModuleNames | None" = None,
+    writeback: bool = True,
+    *,
+    rollback: bool = False,
 ):
     """Enable weight access and writeback for a module.
 
@@ -695,31 +792,36 @@ def enable_weight_access_and_writeback(
             is its own module.
         writeback: Whether modified weights must be written back to the owning sharded/offload
             representation when exiting the context.
+        rollback: Retain aliased CPU backing snapshots for Accelerate and coordinate recoverable
+            FSDP2 staging failures before starting another collective.
+            HF TP and ``nullcontext`` routes yield no rollback callback; callers own restoration.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
-        context = fsdp2_weight_access_and_writeback_context(module, root_model, writeback, names)
+        context = fsdp2_weight_access_and_writeback_context(
+            module, root_model, writeback, names, rollback=rollback
+        )
     elif is_quantized_parallel_linear(module) and hasattr(
         module, "enable_weight_access_and_writeback"
     ):
         # HF transformers TP sharded linear layer
         context = module.enable_weight_access_and_writeback()
-    elif hasattr(module, "_hf_hook"):
+    elif has_accelerate_offload(module):
         from ..plugins.accelerate import weight_access_and_writeback_context
 
-        context = weight_access_and_writeback_context(module, writeback)
+        context = weight_access_and_writeback_context(module, writeback, rollback=rollback)
     else:
         context = nullcontext()
 
-    with context:
-        yield
+    with context as owner_rollback:
+        yield owner_rollback
 
 
 def requires_weight_materialization(module, root_model, names: "ModuleNames | None" = None) -> bool:
     """Whether ``module``'s own weights are currently unreadable and need a window.
 
-    Mirrors the dispatch in :func:`enable_weight_access_and_writeback`, so callers
-    deciding *whether* to open a window agree with what opening one would do. Two things
-    must hold: the module owns tensors that are not directly readable right now
+    Checks the module's own weight owners; the dispatcher also accepts composite modules
+    with offloaded descendants. Two things must hold: the module owns tensors that are
+    not directly readable right now
     (offloaded to meta, or a sharded ``DTensor``), and a context exists that can
     materialize them. Modules already materialized are excluded -- re-entering a window
     would re-run export handlers over already-packed weights.
