@@ -706,12 +706,31 @@ def test_weight_access_mixed_quantizer_buffer_keeps_default_export_path(
 
 
 @pytest.mark.parametrize(
-    "alias_kind", ["nonpersistent", "overlapping", "stepped", "strided_overlap", "retained"]
+    "alias_kind",
+    [
+        "nonpersistent",
+        "overlapping",
+        "stepped",
+        "strided_overlap",
+        "retained",
+        "duplicate_buffer",
+        "duplicate_parameter",
+    ],
 )
 def test_weight_access_rollback_checks_backing_aliases_before_body(alias_kind):
     model = nn.Linear(4, 4, bias=False)
-    model.register_buffer("scale", torch.ones(4))
+    scale = torch.ones(4)
+    if alias_kind == "duplicate_buffer":
+        model.register_buffer("scratch", scale, persistent=False)
+    model.register_buffer("scale", scale)
+    if alias_kind == "duplicate_parameter":
+        model.alias = model.weight
     weights = {name: value.clone() for name, value in model.state_dict().items()}
+    if alias_kind == "duplicate_buffer":
+        weights["scale"] = model.scale.detach()
+    elif alias_kind == "duplicate_parameter":
+        weights["weight"] = weights["weight"].double()
+        weights["alias"] = model.alias.detach()
     if alias_kind == "overlapping":
         weights["scale"] = torch.ones(1).expand(4)
     elif alias_kind == "stepped":
@@ -741,16 +760,20 @@ def test_weight_access_rollback_checks_backing_aliases_before_body(alias_kind):
         hook_class(
             execution_device="cpu",
             offload=True,
-            offload_buffers=alias_kind != "retained",
+            offload_buffers=alias_kind
+            not in ("retained", "duplicate_buffer", "duplicate_parameter"),
             weights_map=weights,
         ),
     )
+    if alias_kind == "duplicate_parameter":
+        model.weight = model.alias  # restore both resident registrations of the same parameter
     if alias_kind == "nonpersistent":
         # Resident managed tensors have independent storage; only scratch aliases the map.
         model.weight = nn.Parameter(weights["weight"].clone())
         model.scale = weights["scale"].clone()
         model.register_buffer("scratch", weights["scale"], persistent=False)
-    original = weights["scale"].clone()
+    backing = weights["alias" if alias_kind == "duplicate_parameter" else "scale"]
+    original = backing.clone()
     if alias_kind in ("overlapping", "strided_overlap"):
         with (
             pytest.raises(ValueError, match="overlapping"),
@@ -761,11 +784,14 @@ def test_weight_access_rollback_checks_backing_aliases_before_body(alias_kind):
         with (
             pytest.raises(RuntimeError, match="body failed"),
             offload_weight_access(model, rollback=True),
+            torch.no_grad(),
         ):
-            if alias_kind == "nonpersistent":
+            if alias_kind == "duplicate_parameter":
+                model.weight.add_(5)
+            elif alias_kind == "nonpersistent":
                 model.scratch[0] += 5
             else:
                 model.scale[0] += 5
             raise RuntimeError("body failed")
-    torch.testing.assert_close(weights["scale"], original, rtol=0, atol=0)
+    torch.testing.assert_close(backing, original, rtol=0, atol=0)
     assert "scratch" not in weights

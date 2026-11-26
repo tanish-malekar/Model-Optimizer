@@ -70,9 +70,9 @@ def _resident_weights_map(weights_map):
 
 def _managed_tensors(module, include_buffers=True, recurse=False):
     """Inspect persistence at each registering owner, without Accelerate 1.6's set mutation."""
-    yield from module.named_parameters(recurse=recurse)
+    yield from module.named_parameters(recurse=recurse, remove_duplicate=False)
     if include_buffers:
-        for name, tensor in module.named_buffers(recurse=recurse):
+        for name, tensor in module.named_buffers(recurse=recurse, remove_duplicate=False):
             path, _, local_name = name.rpartition(".")
             owner = module.get_submodule(path)
             if local_name not in owner._non_persistent_buffers_set:
