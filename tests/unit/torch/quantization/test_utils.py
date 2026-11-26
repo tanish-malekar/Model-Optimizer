@@ -22,8 +22,10 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
+import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import SequentialQuantizer, TensorQuantizer
+from modelopt.torch.quantization.repair import IQRepairPolicy
 from modelopt.torch.quantization.utils import (
     convert_quantization_axis_to_reduce_axis,
     core_utils,
@@ -416,7 +418,7 @@ def test_disable_fsdp_unshard_reshard_shared_group_and_nesting(cpu_dist_workers)
     cpu_dist_workers.run(_shared_group_override_restores_prior_attributes)
 
 
-def _fsdp2_owns_its_params_in_every_state_job(rank, size):
+def _fsdp2_owns_its_params_in_every_state_job(rank, size, repair):
     mesh = init_device_mesh("cpu", (size,))
     model = torch.nn.Module()
     model.dense = torch.nn.Linear(8, 8)
@@ -453,13 +455,56 @@ def _fsdp2_owns_its_params_in_every_state_job(rank, size):
                 pass
     assert scans.call_count == 0
 
+    if repair:
+        boundary = torch.nn.Sequential(torch.nn.Linear(256, 4), torch.nn.Linear(4, 4))
+        mtq.quantize(
+            boundary,
+            {
+                "quant_cfg": [
+                    {"quantizer_name": "*", "enable": False},
+                    {
+                        "quantizer_name": "0.weight_quantizer",
+                        "cfg": {"num_bits": "iq1_m", "backend": "ggml"},
+                    },
+                ],
+                "algorithm": None,
+            },
+        )
+        inputs = torch.randn(2, 256, requires_grad=True)
+        expected = boundary(inputs).detach()
+        fully_shard(boundary, mesh=mesh, reshard_after_forward=True)
+        policy = IQRepairPolicy()
+        try:
+            with fsdp2_weight_access_and_writeback_context(boundary, boundary, writeback=False):
+                fields = policy.prepare(boundary)
+            with fsdp2_weight_access_and_writeback_context(boundary, boundary, writeback=False):
+                boundary(inputs).square().mean().backward()
+                assert all(parameter.grad is None for parameter in boundary.parameters())
+                assert any(
+                    field.grad is not None and field.grad.count_nonzero() for field in fields
+                )
+            assert all(not parameter.requires_grad for parameter in boundary.parameters())
+            policy.close()
+            assert all(parameter.requires_grad for parameter in boundary.parameters())
+            boundary.zero_grad(set_to_none=True)
+            ordinary = boundary(inputs)
+            torch.testing.assert_close(ordinary, expected, rtol=0, atol=0)
+            ordinary.square().mean().backward()
+            assert all(
+                parameter.grad is not None and parameter.grad.to_local().count_nonzero()
+                for parameter in boundary.parameters()
+            )
+        finally:
+            policy.close()
 
-def test_fsdp2_owns_its_parameters_in_every_shard_state(cpu_dist_workers):
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_fsdp2_owns_its_parameters_in_every_shard_state(cpu_dist_workers, repair):
     """FSDP2 registers another parameter object once a unit is unsharded (or resharded after the
     forward, under HSDP), and the weight-access window gathers by ownership: each counts as FSDP2's,
     or a weight it does own would be left sharded in the window. So do the parameters of a unit
     nested in it. The window keeps the set per unit rather than scanning it on every entry."""
-    cpu_dist_workers.run(_fsdp2_owns_its_params_in_every_state_job)
+    cpu_dist_workers.run(_fsdp2_owns_its_params_in_every_state_job, repair)
 
 
 def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
