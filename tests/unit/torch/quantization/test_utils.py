@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import weakref
+from contextlib import nullcontext
 from unittest import mock
 
 import pytest
@@ -526,7 +527,18 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
     layer.requires_grad_(False)
     fully_shard(layer, mesh=dp_mesh, ignored_params=set(layer.experts.parameters()))
     dense_storage = layer.dense.weight.to_local().untyped_storage().data_ptr()
-    with fsdp2_weight_access_and_writeback_context(layer, layer):
+    group_type = type(fully_shard.state(layer)._fsdp_param_group)
+    with (
+        mock.patch.object(
+            group_type,
+            "is_unsharded",
+            new_callable=mock.PropertyMock,
+            side_effect=AttributeError("Opt-in native state is unavailable"),
+        )
+        if failure_stage == "singleton_default"
+        else nullcontext(),
+        fsdp2_weight_access_and_writeback_context(layer, layer),
+    ):
         if failure_stage == "singleton_default":
             assert layer.dense.weight.untyped_storage().data_ptr() == dense_storage
         assert not layer.dense.weight.requires_grad
@@ -650,6 +662,10 @@ def _transactional_nested_fsdp_mesh_mismatch_job(rank, size):
     model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 8))
     fully_shard(model[0], mesh=world)
     fully_shard(model, mesh=singleton)
+    # Model a cache built before FSDP introduced the child's current parameter objects.
+    cached = _fsdp2_owned_params(model)
+    for parameter in model[0].parameters():
+        cached.pop(id(parameter), None)
     originals = dict(model.named_parameters())
     before = {name: value.to_local().clone() for name, value in originals.items()}
     with (

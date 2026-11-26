@@ -16,12 +16,8 @@
 """Test of quantization with FSDP2."""
 
 import copy
-import json
 from contextlib import contextmanager
 from functools import partial
-from pathlib import Path
-from statistics import median
-from time import perf_counter
 
 import pytest
 import torch
@@ -350,7 +346,7 @@ def test_persistent_materialization(dist_workers):
     dist_workers.run(_test_persistent_materialization)
 
 
-def _test_writeback_root_unwrapped(rank, size, profile_dir):
+def _test_writeback_root_unwrapped(rank, size):
     """Writeback works when only the decoder layers are FSDP2-wrapped and the root is unsharded.
 
     The root is only the search boundary: ``enable_weight_access_and_writeback(layer, model)``
@@ -401,76 +397,9 @@ def _test_writeback_root_unwrapped(rank, size, profile_dir):
     with enable_weight_access_and_writeback(layer[0], model):
         assert torch.allclose(layer[0].weight, ref_weight + 1.0)
 
-    shapes = dict.fromkeys(("q_proj", "k_proj", "v_proj", "o_proj"), (2048, 2048))
-    shapes.update(gate_proj=(2048, 8192), up_proj=(2048, 8192), down_proj=(8192, 2048))
-    options = {"device": torch.device("cuda", rank), "dtype": torch.bfloat16}
-    block = nn.Module()
-    for name, (in_features, out_features) in shapes.items():
-        block.add_module(name, nn.Linear(in_features, out_features, bias=False, **options))
-    block.add_module("input_norm", nn.LayerNorm(2048, **options))
-    block.add_module("post_norm", nn.LayerNorm(2048, **options))
-    parameter_count = len(list(block.parameters()))
-    numel = sum(parameter.numel() for parameter in block.parameters())
-    fully_shard(block)
-    measurements = []
-    for rollback in (False, True):
-        with enable_weight_access_and_writeback(block, block, rollback=rollback):
-            pass
-        timings, peaks = [], []
-        for _ in range(3):
-            torch.cuda.synchronize()
-            baseline = torch.cuda.memory_allocated()
-            torch.cuda.reset_peak_memory_stats()
-            start = perf_counter()
-            with enable_weight_access_and_writeback(block, block, rollback=rollback):
-                assert all(not isinstance(parameter, DTensor) for parameter in block.parameters())
-            torch.cuda.synchronize()
-            timings.append((perf_counter() - start) * 1000)
-            peaks.append((torch.cuda.max_memory_allocated() - baseline) / 2**20)
-        measurements.append(
-            {
-                "rollback": rollback,
-                "median_ms": median(timings),
-                "extra_peak_mib": max(peaks),
-            }
-        )
-    with (
-        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile,
-        enable_weight_access_and_writeback(block, block, rollback=True),
-    ):
-        pass
-    torch.cuda.synchronize()
-    synchronization = {
-        event.key: {"count": event.count, "cpu_total_us": event.cpu_time_total}
-        for event in profile.key_averages()
-        if event.key in ("c10d::allreduce_", "aten::_local_scalar_dense")
-    }
-    Path(profile_dir, f"rank-{rank}.json").write_text(
-        json.dumps(
-            {
-                "rank": rank,
-                "world_size": size,
-                "gpu": torch.cuda.get_device_name(rank),
-                "dtype": "bfloat16",
-                "torch": torch.__version__,
-                "cuda": torch.version.cuda,
-                "parameters": parameter_count,
-                "numel": numel,
-                "warmups_per_mode": 1,
-                "repeats": 3,
-                "measurements": measurements,
-                "synchronization": synchronization,
-            }
-        )
-    )
 
-
-def test_writeback_root_unwrapped(dist_workers, tmp_path, capsys):
-    dist_workers.run(_test_writeback_root_unwrapped, str(tmp_path))
-    # Report parent-side so persistent worker output capture cannot hide the measurements.
-    with capsys.disabled():
-        for report in sorted(tmp_path.glob("rank-*.json")):
-            print("FSDP owner-window profile:", report.read_text(), flush=True)
+def test_writeback_root_unwrapped(dist_workers):
+    dist_workers.run(_test_writeback_root_unwrapped)
 
 
 def _test_writeback_cpu_offload(rank, size):

@@ -663,22 +663,22 @@ def fsdp2_weight_access_and_writeback_context(
 
     preflight_error = None
     try:
-        # Native unsharded registrations are temporary views, not persistent shard targets.
-        unsharded = {
-            id(parameter.unsharded_param)
-            for unit in itertools.chain((fsdp_module,), module.modules())
-            if isinstance(unit, FSDPModule)
-            and (group := fully_shard.state(unit)._fsdp_param_group) is not None
-            and group.is_unsharded
-            for parameter in group.fsdp_params
-        }
-        if (
-            rollback
-            and unsharded
-            and any(id(parameter) in unsharded for parameter in module.parameters())
-        ):
-            raise ValueError("Writable FSDP2 access requires reshard() before entering the window")
         if rollback:
+            # Native unsharded registrations are temporary views, not persistent shard targets.
+            unsharded = {
+                id(parameter.unsharded_param)
+                for unit in itertools.chain((fsdp_module,), module.modules())
+                if isinstance(unit, FSDPModule)
+                and (group := fully_shard.state(unit)._fsdp_param_group) is not None
+                and group.is_unsharded
+                for parameter in group.fsdp_params
+            }
+            if any(id(parameter) in unsharded for parameter in module.parameters()):
+                raise ValueError(
+                    "Writable FSDP2 access requires reshard() before entering the window"
+                )
+            # Check and gather the same membership, including newly created post-forward views.
+            owned, refreshed = _fsdp2_owned_params(fsdp_module, refresh=True), True
             for parameter in module.parameters():
                 if not isinstance(parameter, torch.distributed.tensor.DTensor) or not _fsdp2_owns(
                     owned, parameter
