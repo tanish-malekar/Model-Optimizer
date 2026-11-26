@@ -598,16 +598,23 @@ def fsdp2_weight_access_and_writeback_context(
     parameters FSDP2 manages are gathered: a DTensor it does not own (an
     expert-parallel weight ``fully_shard`` was told to ignore, say) stays sharded.
 
-    If TP is implemented with DTensor, the weight will be a local tensor of the
-    TP DTensor under this context. Failed bodies discard local updates; all ranks still
-    redistribute in owner order so peer failure handling can use the process group.
-    ``rollback=False`` keeps the ordinary calibration path: rank-local entry/staging failures
-    are uncoordinated, so callers must terminate the distributed job rather than retry.
-    ``rollback=True`` coordinates local staging failures after completed gathers and before
-    writeback collectives. Coordination-resource allocation or backend collective failures
-    require the owner factory to terminate the distributed job rather than retry.
-    Writable access rejects already-unsharded owners before mutation; call ``reshard()``
-    before retrying. Read-only access preserves an existing unsharded view.
+    If TP is implemented with DTensor, weights are local tensors of the TP DTensor in this scope.
+    Failed bodies skip publication, but aliased values may already have changed without rollback.
+    ``rollback=True`` isolates singleton/replicated aliases and coordinates writable staging errors.
+    Consensus is per parameter: a local failure after one gather must stop peers before the next
+    gather, and writeback preparation must finish on every rank before each scatter.
+    Coordination-resource allocation and backend collective failures require job termination.
+    Without rollback, rank-local entry/staging failures also require terminating the job.
+    No undo callback is yielded; callers own restoration of values published before a later failure.
+
+    Transactional writable access rejects native-unsharded owners before mutation; call
+    ``reshard()`` then retry. Ordinary calibration retains access to existing native full views;
+    their owning materialization scope remains responsible for publishing edits on exit.
+    ``writeback=False`` uses native unshard/reshard, preserving an existing full view. That read-only
+    route supplies no staging coordination or undo callback, even with ``rollback=True``.
+    Transactional windows require matching sharding groups for all managed parameters;
+    open separate windows for nested units with different rank memberships. This is
+    checked before gathering so staging consensus covers every gather participant.
     """
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
@@ -665,8 +672,30 @@ def fsdp2_weight_access_and_writeback_context(
             and group.is_unsharded
             for parameter in group.fsdp_params
         }
-        if unsharded and any(id(parameter) in unsharded for parameter in module.parameters()):
+        if (
+            rollback
+            and unsharded
+            and any(id(parameter) in unsharded for parameter in module.parameters())
+        ):
             raise ValueError("Writable FSDP2 access requires reshard() before entering the window")
+        if rollback:
+            for parameter in module.parameters():
+                if not isinstance(parameter, torch.distributed.tensor.DTensor) or not _fsdp2_owns(
+                    owned, parameter
+                ):
+                    continue
+                mesh = parameter.device_mesh
+                if mesh.ndim < fsdp_dim or any(
+                    torch.distributed.get_process_group_ranks(mesh.get_group(dimension))
+                    != torch.distributed.get_process_group_ranks(
+                        fsdp_device_mesh.get_group(dimension)
+                    )
+                    for dimension in range(fsdp_dim)
+                ):
+                    raise ValueError(
+                        "Transactional FSDP2 access requires the same sharding mesh; "
+                        "open separate windows for differently sharded nested units"
+                    )
     except BaseException as exc:
         preflight_error = exc
     synchronize_staging_error(preflight_error)
@@ -695,7 +724,7 @@ def fsdp2_weight_access_and_writeback_context(
                 )
                 unsharded_tensor = unsharded_dtensor.to_local()
                 # Singleton/replicated gathers can alias the persistent shard: isolate body edits.
-                if (
+                if rollback and (
                     unsharded_tensor.untyped_storage().data_ptr()
                     == param.to_local().untyped_storage().data_ptr()
                 ):
@@ -800,8 +829,9 @@ def enable_weight_access_and_writeback(
         writeback: Whether modified weights must be written back to the owning sharded/offload
             representation when exiting the context.
         rollback: Retain aliased CPU backing snapshots for Accelerate and coordinate recoverable
-            FSDP2 staging failures before starting another collective.
-            HF TP and ``nullcontext`` routes yield no rollback callback; callers own restoration.
+            FSDP2 staging failures before starting another collective in writable windows.
+            Read-only FSDP2 access uses native unshard/reshard without this coordination.
+            FSDP2, HF TP and ``nullcontext`` yield no rollback callback; callers own restoration.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
         context = fsdp2_weight_access_and_writeback_context(

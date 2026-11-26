@@ -88,7 +88,8 @@ def _snapshot_aliased_weights(entered):
     ]
     live_storages = {
         tensor.untyped_storage().data_ptr()
-        for _, _, tensor in tensors
+        for mod, _, _ in entered
+        for tensor in chain(mod.parameters(), mod.buffers())
         if tensor.device.type == "cpu" and tensor.layout == torch.strided
     }
     snapshots = {}
@@ -109,6 +110,8 @@ def _snapshot_aliased_weights(entered):
                 tensor.stride(),
                 tensor.dtype,
             )
+            if torch._debug_has_internal_overlap(tensor) != 0:
+                raise ValueError("Accelerate rollback cannot restore overlapping backing views")
             if key not in snapshots:
                 snapshots[key] = tensor, tensor.detach().clone()
     return snapshots.values()
@@ -272,7 +275,7 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
     error and remains retryable so the caller can finish restoration.
     CPU tensors sharing live weight storage require host snapshots;
     other rollback state holds references and metadata, without copying execution-device weights.
-
+    Only rollback windows refuse mixed meta/resident owners; ordinary windows retain native onload.
     """
     assert any(hasattr(child, "_hf_hook") for child in module.modules())
 
@@ -285,20 +288,21 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
             continue
         if writeback or rollback:
             _resident_weights_map(_weights_map_and_prefix(hook)[0])
-        # Preflight every owner before loading: a mixed set would reload resident updates.
-        offloaded = [
-            tensor.device.type == "meta"
-            for _, tensor in _managed_tensors(
-                mod,
-                include_buffers=hook.offload_buffers,
-                recurse=hook.place_submodules,
-            )
-        ]
-        needs_materialize = any(offloaded)
-        if needs_materialize and not all(offloaded):
-            raise ValueError(
-                "Accelerate weight access requires all managed tensors on meta or resident"
-            )
+        if rollback:
+            # Rollback cannot recover resident updates overwritten during a mixed-state onload.
+            offloaded = [
+                tensor.device.type == "meta"
+                for _, tensor in _managed_tensors(
+                    mod,
+                    include_buffers=hook.offload_buffers,
+                    recurse=hook.place_submodules,
+                )
+            ]
+            if any(offloaded) and not all(offloaded):
+                raise ValueError(
+                    "Accelerate weight access requires all managed tensors on meta or resident"
+                )
+        needs_materialize = any(p.device.type == "meta" for p in mod.parameters())
         materialized.append((mod, hook, needs_materialize))
 
     entered = []
@@ -391,9 +395,11 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
         for mod, hook, needs_materialize in materialized:
             if needs_materialize or (hook.offload_buffers and hook.place_submodules):
                 _carry_quantizers_with_offload(hook)
+            # An enclosing hook may already have loaded this owner's parameters.
+            loads = any(p.device.type == "meta" for p in mod.parameters())
             # pre_forward can fail after loading only part of this owner's tensors.
-            entered.append((mod, hook, needs_materialize))
-            if needs_materialize:
+            entered.append((mod, hook, loads))
+            if loads:
                 hook.pre_forward(mod)
             hook.offload = False
         if rollback:

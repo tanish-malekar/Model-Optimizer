@@ -454,6 +454,9 @@ def _fsdp2_owns_its_params_in_every_state_job(rank, size, asymmetric):
         assert all(layer.get_parameter(name) is parameter for name, parameter in registered.items())
         torch.testing.assert_close(sharded.to_local(), shard_before, rtol=0, atol=0)
         if not asymmetric:
+            # Ordinary calibration windows can run inside persistent native materialization.
+            with enable_weight_access_and_writeback(layer, model):
+                assert layer.weight is unsharded
             with enable_weight_access_and_writeback(layer, model, writeback=False):
                 assert layer.weight is unsharded
     finally:
@@ -494,6 +497,9 @@ def test_fsdp2_owns_its_parameters_in_every_shard_state(cpu_dist_workers, asymme
     forward, under HSDP), and the weight-access window gathers by ownership: each counts as FSDP2's,
     or a weight it does own would be left sharded in the window. So do the parameters of a unit
     nested in it. The window keeps the set per unit rather than scanning it on every entry."""
+    if asymmetric:
+        # Import and initialize on the workers before applying the collective-hang bound.
+        cpu_dist_workers.run(_fsdp2_owns_its_params_in_every_state_job, False)
     timeout, grace = cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace
     try:
         if asymmetric:
@@ -508,7 +514,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
     ep_mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("ep",))
     dp_mesh = (
         init_device_mesh("cpu", (size, 1), mesh_dim_names=("replicate", "dp"))["dp"]
-        if failure_stage == "singleton_body"
+        if failure_stage in ("singleton_body", "singleton_default")
         else init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
     )
     layer = torch.nn.Module()
@@ -519,7 +525,10 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
         layer.experts.register_parameter(name, torch.nn.Parameter(weight))
     layer.requires_grad_(False)
     fully_shard(layer, mesh=dp_mesh, ignored_params=set(layer.experts.parameters()))
+    dense_storage = layer.dense.weight.to_local().untyped_storage().data_ptr()
     with fsdp2_weight_access_and_writeback_context(layer, layer):
+        if failure_stage == "singleton_default":
+            assert layer.dense.weight.untyped_storage().data_ptr() == dense_storage
         assert not layer.dense.weight.requires_grad
         assert not layer.dense.bias.requires_grad
         assert not isinstance(layer.dense.weight, DTensor)  # FSDP2's own: gathered
@@ -535,7 +544,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
     assert scans.call_count == 1
     assert all(weight.to_local().shape[0] == 2 for weight in layer.experts.parameters())
 
-    if failure_stage == "none":
+    if failure_stage in ("none", "singleton_default"):
         return
     originals = dict(layer.named_parameters())
     before = {name: parameter.to_local().detach().clone() for name, parameter in originals.items()}
@@ -589,9 +598,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
             else failure
         )
     assert all(layer.get_parameter(name) is parameter for name, parameter in originals.items())
-    if failure_stage in ("entry", "body_writeback", "singleton_body", "rank0_entry") or (
-        failure_stage == "rank0_body" and rank == 0
-    ):
+    if failure_stage in ("entry", "body_writeback", "singleton_body", "rank0_entry", "rank0_body"):
         for name, parameter in originals.items():
             torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
     if failure_stage == "writeback":
@@ -608,7 +615,16 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
 
 @pytest.mark.parametrize(
     "failure_stage",
-    ["none", "entry", "writeback", "body_writeback", "rank0_body", "singleton_body", "rank0_entry"],
+    [
+        "none",
+        "entry",
+        "writeback",
+        "body_writeback",
+        "rank0_body",
+        "singleton_body",
+        "singleton_default",
+        "rank0_entry",
+    ],
 )
 def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_workers, failure_stage):
     """An expert-parallel weight is a DTensor sharded over the experts that fully_shard was told to
@@ -626,3 +642,29 @@ def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_worke
         cpu_dist_workers.run(_window_leaves_what_fsdp2_does_not_own_job, failure_stage)
     finally:
         cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace = timeout, grace
+
+
+def _transactional_nested_fsdp_mesh_mismatch_job(rank, size):
+    world = init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
+    singleton = init_device_mesh("cpu", (size, 1), mesh_dim_names=("replicate", "dp"))["dp"]
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 8))
+    fully_shard(model[0], mesh=world)
+    fully_shard(model, mesh=singleton)
+    originals = dict(model.named_parameters())
+    before = {name: value.to_local().clone() for name, value in originals.items()}
+    with (
+        pytest.raises(ValueError, match="same sharding mesh"),
+        enable_weight_access_and_writeback(model, model, rollback=True),
+    ):
+        pytest.fail("A transactional window spanning different rank memberships yielded")
+    for name, value in originals.items():
+        assert model.get_parameter(name) is value
+        torch.testing.assert_close(value.to_local(), before[name], rtol=0, atol=0)
+    # Accessing each unit on its actual mesh remains supported.
+    for owner in (model[0], model[1]):
+        with enable_weight_access_and_writeback(owner, model, rollback=True):
+            assert not isinstance(owner.weight, DTensor)
+
+
+def test_transactional_nested_fsdp_requires_same_sharding_mesh(cpu_dist_workers):
+    cpu_dist_workers.run(_transactional_nested_fsdp_mesh_mismatch_job)

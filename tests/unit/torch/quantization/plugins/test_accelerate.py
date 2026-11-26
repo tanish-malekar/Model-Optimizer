@@ -252,7 +252,7 @@ def test_weight_access_restores_owners_after_later_onload_failure(offload_mode):
     devices = {name: tensor.device for name, tensor in model.state_dict().items()}
     with (
         pytest.raises(ValueError),
-        offload_weight_access(model, writeback=False),
+        offload_weight_access(model, writeback=False, rollback=True),
     ):
         pass
     assert {name: tensor.device for name, tensor in model.state_dict().items()} == devices
@@ -322,7 +322,9 @@ def test_weight_access_writeback_failure_preserves_backing_maps(
     sibling = nn.Linear(16, 16, bias=False)
     mtq.replace_quant_module(sibling)
     RealQuantLinear._setup(sibling)
-    packed, _ = INT4QTensor.quantize(sibling.weight.detach(), block_size=16)
+    packed = INT4QTensor(
+        sibling.weight.shape, sibling.weight.dtype, torch.zeros((16, 8), dtype=torch.uint8)
+    )
     sibling.weight = QTensorWrapper(packed)
     registry = sibling._parameters
     root = nn.ModuleDict({"layers": model, "packed_sibling": sibling})
@@ -603,7 +605,7 @@ def test_weight_access_refuses_custom_mapping_before_onload(mapping_mode, writeb
     assert model.weight.is_meta and hook.offload
 
 
-def test_weight_access_publishes_duplicate_hook_slots_before_parent_reload():
+def test_weight_access_publishes_duplicate_hook_slots_before_parent_reload(monkeypatch):
     model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
     mappings = [UserDict({"weight": owner.weight.detach().double()}) for owner in model]
     parent = {f"{index}.weight": values["weight"] for index, values in enumerate(mappings)}
@@ -617,12 +619,23 @@ def test_weight_access_publishes_duplicate_hook_slots_before_parent_reload():
         add_hook_to_module(
             owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mapping)
         )
+    onloads = []
+    for owner in model.modules():
+        hook = owner._hf_hook
+        pre_forward = hook.pre_forward
+
+        def observe_onload(mod, *args, _pre=pre_forward, **kwargs):
+            onloads.append(mod)
+            return _pre(mod, *args, **kwargs)
+
+        monkeypatch.setattr(hook, "pre_forward", observe_onload)
     inputs = torch.randn(2, 4)
     originals = [mapping["weight"].clone() for mapping in mappings]
     with offload_weight_access(model), torch.no_grad():
         assert all(owner.weight.dtype == torch.float32 for owner in model)
         model[0].weight.add_(1)
         model[1].weight.sub_(2)
+        assert onloads == [model]
         expected = model(inputs).detach()
     for index, delta in enumerate((1, -2)):
         torch.testing.assert_close(mappings[index]["weight"], originals[index] + delta)
@@ -635,3 +648,94 @@ def test_weight_access_publishes_duplicate_hook_slots_before_parent_reload():
     finally:
         model._hf_hook.post_forward(model, None)
     torch.testing.assert_close(model(inputs), expected)
+
+
+@pytest.mark.parametrize("writeback", [False, True])
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("resident_field", ["buffer", "weight"])
+def test_weight_access_mixed_quantizer_buffer_keeps_default_export_path(
+    writeback, rollback, resident_field
+):
+    model = nn.Linear(4, 4, bias=False)
+    mtq.replace_quant_module(model)
+    for quantizer in model.modules():
+        if isinstance(quantizer, TensorQuantizer):
+            quantizer.disable()
+    model.input_quantizer._enable_pre_quant_scale = True
+    model.input_quantizer.pre_quant_scale = torch.ones(4)
+    weights = dict(model.state_dict())
+    expected_weight = weights["weight"].clone() + (resident_field == "weight")
+    add_hook_to_module(
+        model,
+        AlignDevicesHook(
+            execution_device="cpu",
+            offload=True,
+            offload_buffers=True,
+            place_submodules=True,
+            weights_map=weights,
+        ),
+    )
+    field = "input_quantizer._pre_quant_scale" if resident_field == "buffer" else "weight"
+    set_module_tensor_to_device(
+        model,
+        field,
+        "cpu",
+        value=weights[field].clone() if resident_field == "buffer" else expected_weight,
+    )
+    resident = model.input_quantizer.pre_quant_scale if resident_field == "buffer" else model.weight
+    with (
+        pytest.raises(ValueError) if rollback else nullcontext(),
+        enable_weight_access_and_writeback(model, model, writeback=writeback, rollback=rollback),
+    ):
+        torch.testing.assert_close(model.weight, expected_weight, rtol=0, atol=0)
+        if resident_field == "buffer":
+            torch.testing.assert_close(model.input_quantizer.pre_quant_scale, torch.ones(4))
+            inputs = torch.ones(2, 4)
+            torch.testing.assert_close(
+                model(inputs), torch.nn.functional.linear(inputs, expected_weight)
+            )
+        else:
+            assert model.input_quantizer.pre_quant_scale.is_meta
+    if rollback:
+        if resident_field == "buffer":
+            assert model.weight.is_meta and model.input_quantizer.pre_quant_scale is resident
+        else:
+            assert model.weight is resident and model.input_quantizer.pre_quant_scale.is_meta
+    elif resident_field == "weight":
+        assert model.weight is resident
+
+
+@pytest.mark.parametrize("alias_kind", ["nonpersistent", "overlapping"])
+def test_weight_access_rollback_checks_backing_aliases_before_body(alias_kind):
+    model = nn.Linear(4, 4, bias=False)
+    model.register_buffer("scale", torch.ones(4))
+    weights = {name: value.clone() for name, value in model.state_dict().items()}
+    if alias_kind == "overlapping":
+        weights["scale"] = torch.ones(1).expand(4)
+    add_hook_to_module(
+        model,
+        AlignDevicesHook(
+            execution_device="cpu", offload=True, offload_buffers=True, weights_map=weights
+        ),
+    )
+    if alias_kind == "nonpersistent":
+        # Resident managed tensors have independent storage; only scratch aliases the map.
+        model.weight = nn.Parameter(weights["weight"].clone())
+        model.scale = weights["scale"].clone()
+        model.register_buffer("scratch", weights["scale"], persistent=False)
+    original = weights["scale"].clone()
+    if alias_kind == "overlapping":
+        with (
+            pytest.raises(ValueError, match="overlapping"),
+            offload_weight_access(model, rollback=True),
+        ):
+            pytest.fail("Unsupported overlapping backing yielded")
+    else:
+        with (
+            pytest.raises(RuntimeError, match="body failed"),
+            offload_weight_access(model, rollback=True),
+        ):
+            model.scratch[0] += 5
+            raise RuntimeError("body failed")
+    torch.testing.assert_close(weights["scale"], original, rtol=0, atol=0)
+    assert "scratch" not in weights
