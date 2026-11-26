@@ -280,12 +280,15 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
     ``rollback=True``, aliased CPU values are also snapshotted for restoration.
     The ``writeback=False`` flag only skips publication: in-place CPU alias mutations require
     ``rollback=True`` to be restored after failure, even in a read-only window.
-    With ``rollback=True``, the yielded callback also permits a caller to undo a locally successful
-    commit after a peer fails. Successful rollback is idempotent; a failed rollback reports its
-    error and remains retryable so the caller can finish restoration.
+    With ``rollback=True``, the yielded callback restores offload backing maps, saved registrations
+    and placement, and snapshotted CPU backing aliases after a local success or failure. It does
+    not restore in-place edits to already-resident execution tensors. Callers must restore those
+    values from their own backups, including inside an outer materialization window, before that
+    outer scope republishes them. Successful callback restoration is idempotent; a failed attempt
+    reports its error and remains retryable so the caller can finish restoration.
     CPU tensors sharing live or retained master storage require host snapshots;
     backing views must have provably disjoint strides (ordinary stepped slices are supported).
-    other rollback state holds references and metadata, without copying execution-device weights.
+    Other rollback state holds references and metadata, without copying execution-device weights.
     Only rollback windows refuse mixed meta/resident owners; ordinary windows retain native onload.
     """
     assert any(hasattr(child, "_hf_hook") for child in module.modules())

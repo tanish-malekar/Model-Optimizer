@@ -831,7 +831,10 @@ def enable_weight_access_and_writeback(
         rollback: Retain aliased CPU backing snapshots for Accelerate and coordinate recoverable
             FSDP2 staging failures before starting another collective in writable windows.
             Read-only FSDP2 access uses native unshard/reshard without this coordination.
-            FSDP2, HF TP and ``nullcontext`` yield no rollback callback; callers own restoration.
+            Accelerate's callback restores backing maps, registrations and captured CPU aliases;
+            callers still restore already-resident execution values from their own backups,
+            including inside outer materialization scopes. FSDP2, HF TP and ``nullcontext`` yield
+            no rollback callback; callers own restoration.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
         context = fsdp2_weight_access_and_writeback_context(
