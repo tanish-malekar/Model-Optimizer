@@ -370,12 +370,26 @@ def _test_writeback_root_unwrapped(rank, size):
     # Warmup forward to trigger FSDP2's lazy_init (mirrors layerwise calibration).
     model(inputs)
 
+    layer.unshard()
+    native_weight = layer[0].weight
+    try:
+        with (
+            pytest.raises(ValueError),
+            enable_weight_access_and_writeback(layer[0], model, rollback=True),
+        ):
+            pytest.fail("A writable window exposed a temporary native FSDP parameter")
+        assert layer[0].weight is native_weight
+        with enable_weight_access_and_writeback(layer[0], model, writeback=False):
+            assert layer[0].weight is native_weight
+    finally:
+        layer.reshard()
+
     # This is the exact call save()/full_restore() make. Before the fix it tripped the
     # ``assert isinstance(root_model, FSDPModule)`` because the root is unwrapped — that's
     # the regression we guard. The DTensor-shape checks are not portable across torch
     # versions when the root is not FSDP-wrapped, so we just verify the writeback path
     # runs and mutations persist.
-    with enable_weight_access_and_writeback(layer[0], model):
+    with enable_weight_access_and_writeback(layer[0], model, rollback=True):
         ref_weight = layer[0].weight.clone()
         layer[0].weight.data.add_(1.0)  # mutate -> exercises the writeback path
 

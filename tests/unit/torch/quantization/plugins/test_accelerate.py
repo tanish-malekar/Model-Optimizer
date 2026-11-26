@@ -14,6 +14,9 @@
 # limitations under the License.
 
 import pickle
+from collections import UserDict
+from collections.abc import Mapping
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -22,11 +25,19 @@ import torch.nn as nn
 import modelopt.torch.quantization as mtq
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.nn import QuantLinearConvBase, TensorQuantizer
+from modelopt.torch.quantization.nn.modules.quant_linear import RealQuantLinear
+from modelopt.torch.quantization.qtensor import INT4QTensor, QTensorWrapper
 from modelopt.torch.quantization.utils.core_utils import enable_weight_access_and_writeback
 
 try:
+    from accelerate import cpu_offload, disk_offload
     from accelerate import hooks as accelerate_hooks
     from accelerate.hooks import AlignDevicesHook, ModelHook, add_hook_to_module
+    from accelerate.utils import set_module_tensor_to_device
+
+    from modelopt.torch.quantization.plugins.accelerate import (
+        weight_access_and_writeback_context as offload_weight_access,
+    )
 except ImportError:
     pytest.skip("accelerate not available", allow_module_level=True)
 
@@ -199,3 +210,428 @@ def test_weight_access_keeps_buffer_persistence_local_to_its_owner(buffer_case, 
                 owner: owner._non_persistent_buffers_set for owner in model.modules()
             } == persistence
             torch.testing.assert_close(model(inputs), expected)
+
+
+@pytest.mark.parametrize("offload_mode", ["direct_hook", "cpu_offload"])
+def test_weight_access_restores_owners_after_later_onload_failure(offload_mode):
+    model = nn.Sequential(*(nn.Linear(4, 4, bias=False) for _ in range(4)))
+    for owner in model:
+        owner.register_buffer("scale", torch.ones(4))
+    originals = [
+        {name: value.detach().clone() for name, value in owner.state_dict().items()}
+        for owner in model
+    ]
+    if offload_mode == "cpu_offload":
+        weights_map = {name: value.detach().clone() for name, value in model.state_dict().items()}
+        cpu_offload(model, execution_device="cpu", offload_buffers=True, state_dict=weights_map)
+        backings = [(weights_map, f"{index}.") for index in range(len(model))]
+    else:
+        add_hook_to_module(model, ModelHook())
+        backings = []
+        for owner, original in zip(model, originals, strict=True):
+            weights_map = {name: value.clone() for name, value in original.items()}
+            add_hook_to_module(
+                owner,
+                AlignDevicesHook(
+                    execution_device="cpu",
+                    offload=True,
+                    offload_buffers=True,
+                    weights_map=weights_map,
+                ),
+            )
+            backings.append((weights_map, ""))
+    hooks = [owner._hf_hook for owner in model]
+
+    # The caller already owns this resident update; entering must not reload its stale map.
+    for name, value in originals[0].items():
+        set_module_tensor_to_device(model[0], name, "cpu", value=value.clone().add_(1))
+    resident_weight = model[0].weight.detach().clone()
+    mixed_name = "weight" if offload_mode == "direct_hook" else "scale"
+    updated = originals[2][mixed_name].clone().add_(2)
+    set_module_tensor_to_device(model[2], mixed_name, "cpu", value=updated)
+    devices = {name: tensor.device for name, tensor in model.state_dict().items()}
+    with (
+        pytest.raises(ValueError),
+        offload_weight_access(model, writeback=False),
+    ):
+        pass
+    assert {name: tensor.device for name, tensor in model.state_dict().items()} == devices
+    assert all(hook.offload for hook in hooks)
+    torch.testing.assert_close(getattr(model[2], mixed_name), updated, rtol=0, atol=0)
+    set_module_tensor_to_device(model[2], mixed_name, "meta")
+
+    # Owner 1 onloads successfully; owner 2 loads its weight then fails on its buffer.
+    backing, prefix = backings[2]
+    missing_key = prefix + "scale"
+    missing = backing.pop(missing_key)
+    devices = {name: tensor.device for name, tensor in model.state_dict().items()}
+    try:
+        with pytest.raises(KeyError) as error, offload_weight_access(model):
+            pytest.fail("Weight access yielded after an incomplete onload")
+        assert error.value.args == (missing_key,)
+        assert {name: tensor.device for name, tensor in model.state_dict().items()} == devices
+        assert all(hook.offload for hook in hooks)
+        torch.testing.assert_close(model[0].weight, resident_weight, rtol=0, atol=0)
+        for index, (owner_backing, owner_prefix) in enumerate(backings):
+            for name, value in originals[index].items():
+                if index != 2 or name != "scale":
+                    torch.testing.assert_close(
+                        owner_backing[owner_prefix + name], value, rtol=0, atol=0
+                    )
+    finally:
+        backing[missing_key] = missing
+
+    with offload_weight_access(model):
+        assert all(not tensor.is_meta for tensor in model.state_dict().values())
+        torch.testing.assert_close(model[0].weight, resident_weight, rtol=0, atol=0)
+    assert {name: tensor.device for name, tensor in model.state_dict().items()} == devices
+    assert all(hook.offload for hook in hooks)
+    inputs = torch.randn(2, 4)
+    expected = inputs @ resident_weight.T
+    for original in originals[1:]:
+        expected = expected @ original["weight"].T
+    torch.testing.assert_close(model(inputs), expected)
+
+
+@pytest.mark.parametrize("offload_mode", ["cpu_offload", "disk_offload"])
+@pytest.mark.parametrize("failure_stage", ["body", "writeback", "cleanup", "partial_cleanup"])
+def test_weight_access_writeback_failure_preserves_backing_maps(
+    offload_mode, failure_stage, tmp_path, monkeypatch
+):
+    model = nn.Sequential(*(nn.Linear(4, 4, bias=False) for _ in range(3)))
+    model[2].weight = model[1].weight
+    for owner in model:
+        owner.register_buffer("scale", torch.ones(4))
+    originals = {name: value.detach().clone() for name, value in model.state_dict().items()}
+    if offload_mode == "cpu_offload":
+        cpu_offload(model, execution_device="cpu", offload_buffers=True)
+    else:
+        disk_offload(model, tmp_path / "offload", execution_device="cpu", offload_buffers=True)
+    hooks = [owner._hf_hook for owner in model]
+    dataset = hooks[0].weights_map.dataset
+    backing = getattr(dataset, "state_dict", dataset)
+    original_backing = dict(backing)
+    tied_map = {}
+    for hook in hooks[1:]:
+        hook.tied_params_map = tied_map
+        hook.tied_params_names.add("weight")
+
+    # An already resident owner can share the CPU backing, as CPU pre_forward does.
+    hooks[0].pre_forward(model[0])
+    resident_weight = model[0].weight
+    sibling = nn.Linear(16, 16, bias=False)
+    mtq.replace_quant_module(sibling)
+    RealQuantLinear._setup(sibling)
+    packed, _ = INT4QTensor.quantize(sibling.weight.detach(), block_size=16)
+    sibling.weight = QTensorWrapper(packed)
+    registry = sibling._parameters
+    root = nn.ModuleDict({"layers": model, "packed_sibling": sibling})
+    devices = {name: value.device for name, value in model.state_dict().items()}
+    failure = RuntimeError("late writeback failure")
+
+    def fail_writeback(module, state_dict, prefix, local_metadata):
+        if failure_stage == "writeback":
+            raise failure
+
+    handle = model[1].register_state_dict_post_hook(fail_writeback)
+    post_forward = None
+    set_tensor = accelerate_hooks.set_module_tensor_to_device
+    armed = True
+
+    def fail_before_last_tensor(owner, name, device, *args, **kwargs):
+        nonlocal armed
+        if owner is model[1] and name == "scale" and device == "meta" and armed:
+            armed = False
+            raise failure
+        return set_tensor(owner, name, device, *args, **kwargs)
+
+    try:
+        with (
+            pytest.raises(RuntimeError) as error,
+            offload_weight_access(root, rollback=True),
+        ):
+            post_forward = hooks[1].post_forward
+
+            def fail_cleanup(owner, output):
+                post_forward(owner, output)
+                if failure_stage == "cleanup":
+                    raise failure
+                if failure_stage == "writeback":
+                    raise RuntimeError("later cleanup failure")
+
+            hooks[1].post_forward = fail_cleanup
+            if failure_stage == "partial_cleanup":
+                monkeypatch.setattr(
+                    accelerate_hooks, "set_module_tensor_to_device", fail_before_last_tensor
+                )
+            with torch.no_grad():
+                for index, owner in enumerate(model):
+                    owner.weight.copy_(originals[f"{index}.weight"] + 1)
+                    owner.scale.copy_(originals[f"{index}.scale"] + 2)
+            if failure_stage != "partial_cleanup":
+                model[-1].register_buffer(
+                    "_ggml_pinned_iq1_s", torch.tensor([3], dtype=torch.uint8)
+                )
+                model[-1].register_buffer("scale", model[-1].scale + 3, persistent=False)
+            if failure_stage == "body":
+                raise failure
+        assert error.value is failure
+    finally:
+        handle.remove()
+        if post_forward is not None:
+            hooks[1].post_forward = post_forward
+        monkeypatch.setattr(accelerate_hooks, "set_module_tensor_to_device", set_tensor)
+
+    assert sibling._parameters is registry
+    metadata = sibling.weight.metadata
+    sibling.weight = nn.Parameter(sibling.weight.detach().clone(), requires_grad=False)
+    assert isinstance(sibling.weight, QTensorWrapper)
+    assert sibling.weight.metadata == metadata
+    after = model.state_dict()
+    assert after.keys() == originals.keys()
+    assert {name: after[name].device for name in devices} == devices
+    assert all(hook.offload for hook in hooks)
+    assert model[0].weight is resident_weight
+    assert not any(tied_map.values())
+    assert backing.keys() == original_backing.keys()
+    for name, value in originals.items():
+        torch.testing.assert_close(dataset[name], value, rtol=0, atol=0)
+    for name, value in original_backing.items():
+        assert backing[name] is value
+    if offload_mode == "cpu_offload":
+        assert backing["1.weight"].data_ptr() == backing["2.weight"].data_ptr()
+
+    with offload_weight_access(model):
+        with torch.no_grad():
+            for index, owner in enumerate(model):
+                owner.weight.copy_(originals[f"{index}.weight"] + 1)
+                owner.scale.copy_(originals[f"{index}.scale"] + 2)
+        model[-1].register_buffer("_ggml_pinned_iq1_s", torch.tensor([3], dtype=torch.uint8))
+    for name, value in originals.items():
+        torch.testing.assert_close(dataset[name], value + (1 if name.endswith("weight") else 2))
+    torch.testing.assert_close(
+        dataset["2._ggml_pinned_iq1_s"], torch.tensor([3], dtype=torch.uint8)
+    )
+    inputs = torch.ones(2, 4)
+    expected = inputs
+    for index in range(3):
+        expected = expected @ (originals[f"{index}.weight"] + 1).T
+    torch.testing.assert_close(model(inputs), expected)
+
+
+@pytest.mark.parametrize("writeback", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("rollback", [False, True])
+def test_weight_access_rollback_snapshots_are_opt_in(writeback, failed, rollback):
+    model = nn.Linear(4, 4, bias=False)
+    original = model.weight.detach().clone()
+    weights = {"weight": model.weight.detach()}
+    backing = weights["weight"]
+    cpu_offload(model, execution_device="cpu", state_dict=weights)
+    registry, parameter = model._parameters, model.weight
+    with (
+        pytest.raises(RuntimeError, match="body failed") if failed else nullcontext(),
+        enable_weight_access_and_writeback(
+            model, model, writeback=writeback, **({"rollback": True} if rollback else {})
+        ) as undo,
+        torch.no_grad(),
+    ):
+        assert model.weight.data_ptr() == backing.data_ptr()
+        model.weight.add_(1)
+        if failed:
+            raise RuntimeError("body failed after an alias write")
+
+    expected = original if failed and rollback else original + 1
+    torch.testing.assert_close(weights["weight"], expected, rtol=0, atol=0)
+    if rollback:
+        # Success commits first; either explicit undo or failure restores the original alias.
+        undo()
+        expected = original
+        assert model._parameters is registry and model.weight is parameter
+        assert weights["weight"] is backing
+        torch.testing.assert_close(backing, original, rtol=0, atol=0)
+        undo()
+        assert model._parameters is registry and model.weight is parameter
+        assert weights["weight"] is backing
+        torch.testing.assert_close(backing, original, rtol=0, atol=0)
+    else:
+        assert undo is None
+    inputs = torch.ones(2, 4)
+    with enable_weight_access_and_writeback(model, model, writeback=False):
+        torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model(inputs), inputs @ expected.T, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_weight_access_rollback_preserves_buffer_registry(failed):
+    class BufferRegistry(dict):
+        pass
+
+    model = nn.Linear(4, 4, bias=False)
+    model.register_buffer("scale", torch.ones(4))
+    model.register_buffer("excluded", torch.zeros(4), persistent=False)
+    weights = dict(model.state_dict())
+    originals = {name: value.clone() for name, value in weights.items()}
+    cpu_offload(model, execution_device="cpu", offload_buffers=True, state_dict=weights)
+    registry = BufferRegistry(model._buffers)
+    registry.metadata = {"owner": object()}
+    metadata = registry.metadata
+    model._buffers = registry
+    buffers = dict(registry)
+    persistence = model._non_persistent_buffers_set
+    exclusions = persistence.copy()
+    with (
+        pytest.raises(RuntimeError, match="body failed") if failed else nullcontext(),
+        offload_weight_access(model, rollback=True) as undo,
+        torch.no_grad(),
+    ):
+        model.scale.add_(2)
+        model.register_buffer("scale", model.scale + 3)
+        model.register_buffer("scratch", torch.full((4,), 7.0), persistent=False)
+        if failed:
+            raise RuntimeError("body failed after buffer registration")
+    if not failed:
+        torch.testing.assert_close(weights["scale"], originals["scale"] + 5)
+        undo()
+    assert model._non_persistent_buffers_set is persistence
+    assert persistence == exclusions
+    assert model._buffers is registry
+    assert isinstance(model._buffers, BufferRegistry) and registry.metadata is metadata
+    assert registry.keys() == buffers.keys()
+    assert all(registry[name] is tensor for name, tensor in buffers.items())
+    for name, value in originals.items():
+        torch.testing.assert_close(weights[name], value, rtol=0, atol=0)
+    with offload_weight_access(model, writeback=False):
+        torch.testing.assert_close(model.scale, originals["scale"], rtol=0, atol=0)
+
+
+def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(monkeypatch):
+    model = nn.Linear(4, 4, bias=False)
+    original = model.weight.detach().clone()
+    weights = {"weight": model.weight.detach()}
+    backing = weights["weight"]
+    cpu_offload(model, execution_device="cpu", state_dict=weights)
+    registry, parameter = model._parameters, model.weight
+    with offload_weight_access(model, rollback=True) as undo, torch.no_grad():
+        model.weight.add_(1)
+    torch.testing.assert_close(weights["weight"], original + 1, rtol=0, atol=0)
+
+    copy_tensor = torch.Tensor.copy_
+    restores = 0
+    failure = RuntimeError("one-shot snapshot restore failure")
+
+    def fail_first_restore(tensor, source, *args, **kwargs):
+        nonlocal restores
+        if tensor is backing:
+            restores += 1
+            if restores == 1:
+                raise failure
+        return copy_tensor(tensor, source, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", fail_first_restore)
+    with pytest.raises(RuntimeError) as error:
+        undo()
+    assert error.value is failure
+    torch.testing.assert_close(backing, original + 1, rtol=0, atol=0)
+    undo()
+    assert restores == 2
+    assert weights["weight"] is backing
+    assert model._parameters is registry and model.weight is parameter
+    torch.testing.assert_close(backing, original, rtol=0, atol=0)
+    undo()
+    assert restores == 2
+    assert weights["weight"] is backing
+    assert model._parameters is registry and model.weight is parameter
+    with offload_weight_access(model, writeback=False):
+        torch.testing.assert_close(model.weight, original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mapping_mode", ["unknown", "custom_dict", "custom_userdict"])
+@pytest.mark.parametrize("writeback", [False, True])
+def test_weight_access_refuses_custom_mapping_before_onload(mapping_mode, writeback, monkeypatch):
+    model = nn.Linear(4, 4, bias=False)
+
+    class LazyWeights(Mapping):
+        def __getitem__(self, key):
+            pytest.fail("Preflight read an unknown lazy mapping")
+
+        def __iter__(self):
+            return iter(("weight",))
+
+        def __len__(self):
+            return 1
+
+    class RedirectedDict(dict):
+        def __getitem__(self, key):
+            return super().__getitem__("cpu." + key)
+
+        def __contains__(self, key):
+            return super().__contains__("cpu." + key)
+
+    class RedirectedWeights(UserDict):
+        def __getitem__(self, key):
+            return self.data["cpu." + key]
+
+        def __contains__(self, key):
+            return "cpu." + key in self.data
+
+    mapping = (
+        LazyWeights()
+        if mapping_mode == "unknown"
+        else (RedirectedDict if mapping_mode == "custom_dict" else RedirectedWeights)(
+            {"cpu.weight": model.weight.detach().double()}
+        )
+    )
+    add_hook_to_module(
+        model, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mapping)
+    )
+    hook, parameter, registry = model._hf_hook, model.weight, model._parameters
+    onloads = []
+    pre_forward = hook.pre_forward
+
+    def observe_onload(*args, **kwargs):
+        onloads.append(True)
+        return pre_forward(*args, **kwargs)
+
+    monkeypatch.setattr(hook, "pre_forward", observe_onload)
+    with (
+        pytest.raises(ValueError),
+        offload_weight_access(model, writeback=writeback, rollback=not writeback),
+    ):
+        pytest.fail("Uninspectable mapping yielded")
+    assert not onloads and model.weight is parameter and model._parameters is registry
+    assert model.weight.is_meta and hook.offload
+
+
+def test_weight_access_publishes_duplicate_hook_slots_before_parent_reload():
+    model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+    mappings = [UserDict({"weight": owner.weight.detach().double()}) for owner in model]
+    parent = {f"{index}.weight": values["weight"] for index, values in enumerate(mappings)}
+    add_hook_to_module(
+        model,
+        AlignDevicesHook(
+            execution_device="cpu", offload=True, place_submodules=True, weights_map=parent
+        ),
+    )
+    for owner, mapping in zip(model, mappings, strict=True):
+        add_hook_to_module(
+            owner, AlignDevicesHook(execution_device="cpu", offload=True, weights_map=mapping)
+        )
+    inputs = torch.randn(2, 4)
+    originals = [mapping["weight"].clone() for mapping in mappings]
+    with offload_weight_access(model), torch.no_grad():
+        assert all(owner.weight.dtype == torch.float32 for owner in model)
+        model[0].weight.add_(1)
+        model[1].weight.sub_(2)
+        expected = model(inputs).detach()
+    for index, delta in enumerate((1, -2)):
+        torch.testing.assert_close(mappings[index]["weight"], originals[index] + delta)
+        torch.testing.assert_close(parent[f"{index}.weight"], originals[index] + delta)
+        assert mappings[index]["weight"].dtype == parent[f"{index}.weight"].dtype == torch.float64
+    model._hf_hook.pre_forward(model)
+    try:
+        actual = inputs @ model[0].weight.T @ model[1].weight.T
+        torch.testing.assert_close(actual, expected)
+    finally:
+        model._hf_hook.post_forward(model, None)
+    torch.testing.assert_close(model(inputs), expected)
