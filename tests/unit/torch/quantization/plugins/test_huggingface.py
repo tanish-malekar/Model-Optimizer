@@ -36,17 +36,19 @@ from _test_utils.torch.transformers_models import (
 import modelopt.torch.quantization as mtq
 from modelopt.recipe.loader import load_recipe
 from modelopt.torch.quantization.algorithms import _AutoQuantizeBaseSearcher
-from modelopt.torch.quantization.config import LayerwiseConfig
+from modelopt.torch.quantization.config import LayerwiseConfig, QuantizerAttributeConfig
 from modelopt.torch.quantization.ggml import GGML_FORMAT_REGISTRY
 from modelopt.torch.quantization.ggml.common import pinned_importance, pinned_packed_weight
 from modelopt.torch.quantization.nn import QuantLinear, QuantModuleRegistry, TensorQuantizer
 from modelopt.torch.quantization.plugins.huggingface import (
     _QuantHFParallelLinear,
+    _transposed_quantize,
     _TransposedExpertsCalibMixin,
     convert_hf_parallel_linears_on_the_fly,
     get_homogeneous_hf_decoder_layers,
     is_homogeneous_hf_model,
 )
+from modelopt.torch.quantization.repair_formats import IQScaleState
 from modelopt.torch.quantization.utils.layerwise_calib import LayerActivationCollector
 from modelopt.torch.utils.distributed import DistributionPlan, set_distribution_plan
 
@@ -560,3 +562,30 @@ def test_initialize_qdq_weights_hf_roundtrip(tmp_path, num_bits, gptq):
         parameter.grad = torch.ones_like(parameter)
     optimizer.step()
     torch.testing.assert_close(restored(inputs).logits, before, rtol=0, atol=0)
+
+
+def test_transposed_native_fields_keep_master_gradients_and_ordinary_ste():
+    torch.manual_seed(17)
+    weight = torch.randn(256, 2)
+    quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(num_bits="iq1_m", backend="ggml", block_sizes={-1: 256})
+    )
+    quantizer(weight.T.contiguous())
+    state = IQScaleState(quantizer, weight.T.contiguous(), weight.T.shape)
+    object.__setattr__(quantizer, "_fake_quantize", state)
+    quantizer._local_repair_active = True
+    try:
+        output = _transposed_quantize(weight, quantizer)
+        torch.testing.assert_close(output, state(weight.T.contiguous()).T, rtol=0, atol=0)
+        output.square().sum().backward()
+        assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in state.parameters())
+        assert not weight.requires_grad and weight.grad is None
+    finally:
+        del quantizer._fake_quantize
+        del quantizer._local_repair_active
+    source = weight.clone().requires_grad_()
+    ordinary = _transposed_quantize(source, quantizer)
+    torch.testing.assert_close(ordinary, quantizer(source.T.contiguous()).T, rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(ordinary.sum(), source)[0], torch.ones_like(source)
+    )
