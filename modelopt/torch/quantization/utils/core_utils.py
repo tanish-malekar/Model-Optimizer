@@ -599,9 +599,10 @@ def fsdp2_weight_access_and_writeback_context(
     expert-parallel weight ``fully_shard`` was told to ignore, say) stays sharded.
 
     If TP is implemented with DTensor, weights are local tensors of the TP DTensor in this scope.
-    Failed bodies skip publication, but aliased values may already have changed without rollback.
+    Default writable windows coordinate body failures once before publication so every rank fails
+    and skips writeback. Aliased values may already have changed without rollback.
     ``rollback=True`` isolates singleton/replicated aliases and coordinates writable staging errors.
-    Consensus is per parameter: a local failure after one gather must stop peers before the next
+    Its additional consensus is per parameter: a failure after one gather stops peers before the next
     gather, and writeback preparation must finish on every rank before each scatter.
     Coordination-resource allocation and backend collective failures require job termination.
     Without rollback, rank-local entry/staging failures also require terminating the job.
@@ -634,14 +635,10 @@ def fsdp2_weight_access_and_writeback_context(
     ready = propagating = False
     error = None
 
-    failure_flag = (
-        torch.zeros((), dtype=torch.int32, device=fsdp_device_mesh.device_type)
-        if rollback
-        else None
-    )
+    failure_flag = torch.zeros((), dtype=torch.int32, device=fsdp_device_mesh.device_type)
 
-    def synchronize_staging_error(local_error):
-        if failure_flag is not None:
+    def synchronize_staging_error(local_error, *, coordinate=rollback):
+        if coordinate:
             failure_flag.fill_(local_error is not None)
             for dimension in range(fsdp_dim):
                 torch.distributed.all_reduce(
@@ -650,7 +647,7 @@ def fsdp2_weight_access_and_writeback_context(
                     group=fsdp_device_mesh.get_group(dimension),
                 )
             if failure_flag.item() and local_error is None:
-                local_error = RuntimeError("FSDP2 weight-access staging failed on another rank")
+                local_error = RuntimeError("FSDP2 weight-access failed on another rank")
         if local_error is not None:
             raise local_error
 
@@ -758,7 +755,12 @@ def fsdp2_weight_access_and_writeback_context(
         error, propagating = exc, True
         raise
     finally:
-        if ready:
+        if ready and not rollback:
+            try:
+                synchronize_staging_error(error, coordinate=True)
+            except BaseException as exc:
+                record_error(exc)
+        if ready and (rollback or error is None):
             # Attempt each writeback in owner order, even after a local failure.
             for (
                 original_param,
@@ -833,8 +835,11 @@ def enable_weight_access_and_writeback(
             Read-only FSDP2 access uses native unshard/reshard without this coordination.
             Accelerate's callback restores backing maps, registrations and captured CPU aliases;
             callers still restore already-resident execution values from their own backups,
-            including inside outer materialization scopes. FSDP2, HF TP and ``nullcontext`` yield
-            no rollback callback; callers own restoration.
+            including inside outer materialization scopes. The callback becomes valid after exit
+            and expires when overlapping access enters or publishes, including read-only or failed
+            access and enclosing publication. Stale undo raises before mutation; successful undo
+            stays idempotent. FSDP2, HF TP and ``nullcontext`` yield no rollback callback; callers
+            own restoration.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
         context = fsdp2_weight_access_and_writeback_context(

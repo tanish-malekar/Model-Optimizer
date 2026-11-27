@@ -21,6 +21,7 @@ from collections import OrderedDict, UserDict
 from contextlib import contextmanager
 from itertools import chain
 from typing import Any
+from weakref import WeakKeyDictionary, ref
 
 import torch
 import transformers
@@ -35,6 +36,8 @@ import modelopt.torch.quantization as mtq
 from ..nn import TensorQuantizer
 
 __all__ = ["init_quantized_weights"]
+
+_ROLLBACK_RECEIPTS = WeakKeyDictionary()
 
 
 def _get_offload_hook(hook):
@@ -77,6 +80,37 @@ def _managed_tensors(module, include_buffers=True, recurse=False):
             owner = module.get_submodule(path)
             if local_name not in owner._non_persistent_buffers_set:
                 yield name, tensor
+
+
+def _rollback_scope(module, materialized):
+    scope = {("module", id(mod)) for mod in module.modules()}
+    tensors = list(chain(module.parameters(), module.buffers()))
+    for mod, hook, _ in materialized:
+        dataset, prefix = _weights_map_and_prefix(hook)
+        if type(dataset) is OffloadedWeightsLoader:
+            dataset = dataset.state_dict
+        if type(dataset) is UserDict:
+            dataset = dataset.data
+        scope.add(("map", id(dataset)))
+        if hook.tied_params_map is not None:
+            scope.add(("ties", id(hook.tied_params_map)))
+        if type(dataset) in (dict, OrderedDict):
+            tensors.extend(
+                dataset.get(prefix + name)
+                for name, _ in _managed_tensors(mod, recurse=hook.place_submodules)
+            )
+    for tensor in tensors:
+        if isinstance(tensor, torch.Tensor):
+            scope.add(("tensor", id(tensor)))
+            if tensor.device.type == "cpu" and tensor.layout == torch.strided:
+                scope.add(("storage", tensor.untyped_storage().data_ptr()))
+    return scope
+
+
+def _invalidate_rollbacks(scope):
+    for receipt, affected in list(_ROLLBACK_RECEIPTS.items()):
+        if not scope.isdisjoint(affected):
+            _ROLLBACK_RECEIPTS.pop(receipt, None)
 
 
 def _snapshot_aliased_weights(entered, retained):
@@ -286,6 +320,12 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
     values from their own backups, including inside an outer materialization window, before that
     outer scope republishes them. Successful callback restoration is idempotent; a failed attempt
     reports its error and remains retryable so the caller can finish restoration.
+    A callback is valid only after its window exits and until another overlapping access enters
+    or publishes, including read-only or failed accesses and enclosing-window publication.
+    Overlap includes shared owners, registered tensors, canonical backing maps, tied-parameter
+    metadata, or native CPU storage. An expired callback raises before restoring anything;
+    a completed callback stays idempotent. Tracking holds weak callbacks and metadata,
+    never global tensor/model references.
     CPU tensors sharing live or retained master storage require host snapshots;
     backing views must have provably disjoint strides (ordinary stepped slices are supported).
     Other rollback state holds references and metadata, without copying execution-device weights.
@@ -352,8 +392,12 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
         if hook.tied_params_map is not None
     }
     rolled_back = False
+    scope = None
+    if rollback or _ROLLBACK_RECEIPTS:
+        scope = _rollback_scope(module, materialized)
+        _invalidate_rollbacks(scope)
 
-    def undo():
+    def restore():
         nonlocal rolled_back
         if rolled_back:
             return
@@ -405,6 +449,19 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
             raise rollback_error
         rolled_back = True
 
+    def undo():
+        if rolled_back:
+            return
+        receipt = receipt_ref()
+        if receipt not in _ROLLBACK_RECEIPTS:
+            raise RuntimeError(
+                "Accelerate rollback callback is not valid before exit or after overlapping access"
+            )
+        restore()
+        _ROLLBACK_RECEIPTS.pop(receipt, None)
+
+    receipt_ref = ref(undo)
+
     try:
         for mod, hook, needs_materialize in materialized:
             if needs_materialize or (hook.offload_buffers and hook.place_submodules):
@@ -425,6 +482,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
         propagating = True
         raise
     finally:
+        if _ROLLBACK_RECEIPTS:
+            _invalidate_rollbacks((scope or set()) | _rollback_scope(module, materialized))
         if ready and writeback and not propagating:
             # Publish every backing slot before a nested hook can replace shared tensors by meta.
             for mod, hook, _ in reversed(entered):
@@ -447,9 +506,14 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
                     error.add_note(f"Accelerate weight-access cleanup failed: {exc!r}")
         if error is not None:
             try:
-                undo()
+                restore()
             except BaseException as exc:
                 error.add_note(f"Accelerate weight-access rollback failed: {exc!r}")
+        if rollback or _ROLLBACK_RECEIPTS:
+            scope = (scope or set()) | _rollback_scope(module, materialized)
+            _invalidate_rollbacks(scope)
+        if ready and rollback and not rolled_back:
+            _ROLLBACK_RECEIPTS[undo] = scope
         if error is not None and not propagating:
             raise error
 

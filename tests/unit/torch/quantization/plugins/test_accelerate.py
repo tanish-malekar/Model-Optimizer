@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import pickle
+import weakref
 from collections import UserDict
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -507,7 +509,10 @@ def test_weight_access_rollback_preserves_buffer_registry(failed):
         torch.testing.assert_close(model.scale, originals["scale"], rtol=0, atol=0)
 
 
-def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(monkeypatch):
+@pytest.mark.parametrize("intervening", [False, True])
+def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(
+    monkeypatch, intervening
+):
     model = nn.Linear(4, 4, bias=False)
     original = model.weight.detach().clone()
     weights = {"weight": model.weight.detach()}
@@ -535,6 +540,16 @@ def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(monk
         undo()
     assert error.value is failure
     torch.testing.assert_close(backing, original + 1, rtol=0, atol=0)
+    if intervening:
+        with offload_weight_access(model, writeback=False):
+            pass
+        try:
+            with pytest.raises(RuntimeError):
+                undo()
+        finally:
+            torch.testing.assert_close(backing, original + 1, rtol=0, atol=0)
+        assert restores == 1
+        return
     undo()
     assert restores == 2
     assert weights["weight"] is backing
@@ -546,6 +561,135 @@ def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(monk
     assert model._parameters is registry and model.weight is parameter
     with offload_weight_access(model, writeback=False):
         torch.testing.assert_close(model.weight, original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("later_mode", ["write", "read_only", "failed"])
+@pytest.mark.parametrize(
+    "overlap", ["same_owner", "shared_mapping", "shared_storage", "shared_ties", "independent"]
+)
+def test_weight_access_undo_expires_before_later_overlapping_access(overlap, later_mode):
+    first = nn.Linear(4, 4, bias=False)
+    original = first.weight.detach().clone()
+    first_weights = {"weight": first.weight.detach()}
+    ties = {}
+    if overlap == "shared_ties":
+        add_hook_to_module(
+            first,
+            AlignDevicesHook(
+                execution_device="cpu",
+                offload=True,
+                weights_map=first_weights,
+                tied_params_map=ties,
+            ),
+        )
+    else:
+        cpu_offload(first, execution_device="cpu", state_dict=first_weights)
+    with offload_weight_access(first, rollback=True) as undo, torch.no_grad():
+        first.weight.add_(1)
+
+    if overlap == "same_owner":
+        later, later_weights = first, first_weights
+    else:
+        later = nn.Linear(4, 4, bias=False)
+        later_weights = (
+            first_weights
+            if overlap == "shared_mapping"
+            else {
+                "weight": first_weights["weight"].view(4, 4)
+                if overlap == "shared_storage"
+                else first_weights["weight"].clone()
+            }
+        )
+        if overlap == "independent" and later_mode == "read_only":
+
+            class NativeWeights(dict):
+                pass
+
+            later_weights = NativeWeights(later_weights)
+        if overlap == "shared_ties":
+            add_hook_to_module(
+                later,
+                AlignDevicesHook(
+                    execution_device="cpu",
+                    offload=True,
+                    weights_map=later_weights,
+                    tied_params_map=ties,
+                ),
+            )
+        else:
+            cpu_offload(later, execution_device="cpu", state_dict=later_weights)
+    with (
+        pytest.raises(RuntimeError) if later_mode == "failed" else nullcontext(),
+        offload_weight_access(later, writeback=later_mode != "read_only"),
+        torch.no_grad(),
+    ):
+        if later_mode != "read_only":
+            later.weight.add_(2)
+        if overlap == "shared_ties":
+            ties[later.weight.data_ptr()] = {"cpu": later.weight}
+        if later_mode == "failed":
+            raise RuntimeError("later body failed")
+    expected = original + (1 if later_mode == "read_only" else 3)
+    torch.testing.assert_close(later_weights["weight"], expected, rtol=0, atol=0)
+    registry, parameter = later._parameters, later.weight
+    backing = later_weights["weight"]
+    tied_state = {pointer: entries.copy() for pointer, entries in ties.items()}
+    try:
+        with pytest.raises(RuntimeError) if overlap != "independent" else nullcontext():
+            undo()
+    finally:
+        # Even the refusal must precede any journal replay or alias copy.
+        torch.testing.assert_close(later_weights["weight"], expected, rtol=0, atol=0)
+        assert later_weights["weight"] is backing
+        assert later._parameters is registry and later.weight is parameter
+        assert ties.keys() == tied_state.keys()
+        assert all(
+            ties[pointer][device] is tensor
+            for pointer, entries in tied_state.items()
+            for device, tensor in entries.items()
+        )
+    if overlap == "independent":
+        torch.testing.assert_close(first_weights["weight"], original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("stage", ["while_open", "outer_publication"])
+def test_weight_access_undo_is_valid_only_after_its_own_exit(stage):
+    model = nn.Linear(4, 4, bias=False)
+    original = model.weight.detach().clone()
+    weights = {"weight": model.weight.detach()}
+    cpu_offload(model, execution_device="cpu", state_dict=weights)
+    with (
+        offload_weight_access(model) if stage == "outer_publication" else nullcontext(),
+        torch.no_grad(),
+    ):
+        with offload_weight_access(model, rollback=True) as undo:
+            model.weight.add_(1)
+            if stage == "while_open":
+                try:
+                    with pytest.raises(RuntimeError):
+                        undo()
+                finally:
+                    torch.testing.assert_close(weights["weight"], original + 1, rtol=0, atol=0)
+        if stage == "while_open":
+            undo()
+    expected = original if stage == "while_open" else original + 1
+    try:
+        with pytest.raises(RuntimeError) if stage == "outer_publication" else nullcontext():
+            undo()
+    finally:
+        torch.testing.assert_close(weights["weight"], expected, rtol=0, atol=0)
+
+
+def test_weight_access_undo_tracking_does_not_retain_abandoned_models():
+    model = nn.Linear(4, 4, bias=False)
+    cpu_offload(model, execution_device="cpu")
+    with offload_weight_access(model, rollback=True) as undo:
+        pass
+    owner_ref, receipt_ref = weakref.ref(model), weakref.ref(undo)
+    del model, undo
+    assert receipt_ref() is None
+    gc.collect()
+    assert owner_ref() is None and receipt_ref() is None
 
 
 @pytest.mark.parametrize("mapping_mode", ["unknown", "custom_dict", "custom_userdict"])

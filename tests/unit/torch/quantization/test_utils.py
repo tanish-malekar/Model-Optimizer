@@ -582,7 +582,8 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
             armed = False
             raise failure
         if (
-            failure_stage not in ("entry", "rank0_body", "singleton_body", "rank0_entry")
+            failure_stage
+            not in ("entry", "rank0_body", "rank0_body_default", "singleton_body", "rank0_entry")
             and tensor.placements[0].is_replicate()
             and armed
         ):
@@ -591,28 +592,42 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
             raise failure
         return result
 
-    with (
-        mock.patch.object(DTensor, "redistribute", fail_once),
-        pytest.raises(RuntimeError) as error,
-        enable_weight_access_and_writeback(layer, layer, rollback=True),
-        torch.no_grad(),
-    ):
-        layer.dense.weight.add_(1)
-        layer.dense.bias.add_(2)
-        if failure_stage in ("body_writeback", "singleton_body") or (
-            failure_stage == "rank0_body" and rank == 0
+    error = None
+    try:
+        with (
+            mock.patch.object(DTensor, "redistribute", fail_once),
+            enable_weight_access_and_writeback(
+                layer, layer, rollback=failure_stage != "rank0_body_default"
+            ),
+            torch.no_grad(),
         ):
-            raise body_failure
-    if not (failure_stage in ("rank0_entry", "rank0_body") and rank != 0):
-        assert error.value is (
-            body_failure
-            if failure_stage in ("body_writeback", "rank0_body", "singleton_body")
-            else failure
-        )
+            layer.dense.weight.add_(1)
+            layer.dense.bias.add_(2)
+            if failure_stage in ("body_writeback", "singleton_body") or (
+                failure_stage in ("rank0_body", "rank0_body_default") and rank == 0
+            ):
+                raise body_failure
+    except RuntimeError as exc:
+        error = exc
     assert all(layer.get_parameter(name) is parameter for name, parameter in originals.items())
-    if failure_stage in ("entry", "body_writeback", "singleton_body", "rank0_entry", "rank0_body"):
+    if failure_stage in (
+        "entry",
+        "body_writeback",
+        "singleton_body",
+        "rank0_entry",
+        "rank0_body",
+        "rank0_body_default",
+    ):
         for name, parameter in originals.items():
             torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
+    assert error is not None, "A peer's body failure must fail the context on every rank"
+    if not (failure_stage in ("rank0_entry", "rank0_body", "rank0_body_default") and rank != 0):
+        assert error is (
+            body_failure
+            if failure_stage
+            in ("body_writeback", "rank0_body", "rank0_body_default", "singleton_body")
+            else failure
+        )
     if failure_stage == "writeback":
         # Transactional staging coordination stops later owners from publishing after failure.
         torch.testing.assert_close(
@@ -633,6 +648,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
         "writeback",
         "body_writeback",
         "rank0_body",
+        "rank0_body_default",
         "singleton_body",
         "singleton_default",
         "rank0_entry",
@@ -643,12 +659,12 @@ def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_worke
     ignore. The weight-access window gathers FSDP2's parameters only, so it stays sharded: gathering
     it would hand every rank every expert. Each such weight misses the window's kept set, which it
     scans again once, not once per weight."""
-    if failure_stage == "rank0_entry":
+    if failure_stage in ("rank0_entry", "rank0_body_default"):
         # Warm imports before bounding the injected collective-order failure.
         cpu_dist_workers.run(_window_leaves_what_fsdp2_does_not_own_job, "none")
     timeout, grace = cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace
     try:
-        if failure_stage == "rank0_entry":
+        if failure_stage in ("rank0_entry", "rank0_body_default"):
             cpu_dist_workers.job_timeout = 15
             cpu_dist_workers.failure_grace = 2
         cpu_dist_workers.run(_window_leaves_what_fsdp2_does_not_own_job, failure_stage)
