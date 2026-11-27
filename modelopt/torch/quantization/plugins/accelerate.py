@@ -104,7 +104,11 @@ def _rollback_scope(module, materialized):
     for tensor in tensors:
         if isinstance(tensor, torch.Tensor):
             scope.add(("tensor", id(tensor)))
-            if tensor.device.type == "cpu" and tensor.layout == torch.strided:
+            if (
+                tensor.device.type == "cpu"
+                and tensor.layout == torch.strided
+                and tensor.numel() > 0
+            ):
                 scope.add(("storage", tensor.untyped_storage().data_ptr()))
     return scope
 

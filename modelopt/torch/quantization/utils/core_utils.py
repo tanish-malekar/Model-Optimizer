@@ -441,10 +441,7 @@ def _get_fsdp2_mesh(module: nn.Module):
     pg = fsdp_state._fsdp_param_group
     if pg is None:
         return None
-    # A root FSDP module has reshard_after_forward=False by default, so its
-    # post_forward_mesh_info is None; fall back to the sharding mesh (mesh_info),
-    # which is the same FSDP shard mesh (post_forward_mesh_info is only the reshard target).
-    mesh_info = pg.post_forward_mesh_info or pg.mesh_info
+    mesh_info = pg.post_forward_mesh_info if pg.is_sharded_post_forward else pg.mesh_info
     return mesh_info.mesh if mesh_info is not None else None
 
 
@@ -637,7 +634,7 @@ def fsdp2_weight_access_and_writeback_context(
 
     failure_flag = None
 
-    def synchronize_staging_error(local_error, *, coordinate=rollback):
+    def synchronize_staging_error(local_error, *, coordinate=rollback, mesh=fsdp_device_mesh):
         nonlocal failure_flag
         if coordinate:
             if failure_flag is None:
@@ -645,11 +642,11 @@ def fsdp2_weight_access_and_writeback_context(
                     (), dtype=torch.int32, device=fsdp_device_mesh.device_type
                 )
             failure_flag.fill_(local_error is not None)
-            for dimension in range(fsdp_dim):
+            for dimension in range(mesh.ndim):
                 torch.distributed.all_reduce(
                     failure_flag,
                     op=torch.distributed.ReduceOp.MAX,
-                    group=fsdp_device_mesh.get_group(dimension),
+                    group=mesh.get_group(dimension),
                 )
             if failure_flag.item() and local_error is None:
                 local_error = RuntimeError("FSDP2 weight-access failed on another rank")
@@ -708,7 +705,13 @@ def fsdp2_weight_access_and_writeback_context(
     except BaseException as exc:
         preflight_error = exc
     coordinate_window = rollback or bool(gather_params)
-    synchronize_staging_error(preflight_error, coordinate=coordinate_window)
+    # Refuse rank-asymmetric native views on stable groups, including post-forward full views.
+    entry_mesh = (
+        fully_shard.state(fsdp_module)._fsdp_param_group.mesh_info.mesh
+        if rollback
+        else fsdp_device_mesh
+    )
+    synchronize_staging_error(preflight_error, coordinate=coordinate_window, mesh=entry_mesh)
 
     try:
         for name, param in gather_params:

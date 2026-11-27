@@ -586,6 +586,8 @@ def test_weight_access_undo_expires_before_later_overlapping_access(overlap, lat
     redirected = overlap in ("redirected_dict", "opaque_userdict", "external_dict")
     shared_storage = overlap == "shared_storage" or redirected
     first = nn.Linear(4, 4, bias=False)
+    if overlap == "independent":
+        first.register_buffer("empty", torch.empty(0), persistent=False)
     original = first.weight.detach().clone()
     first_weights = {"weight": first.weight.detach()}
     ties = {}
@@ -608,6 +610,8 @@ def test_weight_access_undo_expires_before_later_overlapping_access(overlap, lat
         later, later_weights = first, first_weights
     else:
         later = nn.Linear(4, 4, bias=False)
+        if overlap == "independent":
+            later.register_buffer("empty", torch.empty(0), persistent=False)
         later_weights = (
             first_weights
             if overlap == "shared_mapping"
