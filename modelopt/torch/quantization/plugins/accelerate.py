@@ -99,8 +99,6 @@ def _rollback_scope(module, materialized):
                 dict.get(dataset, prefix + name)
                 for name, _ in _managed_tensors(mod, recurse=hook.place_submodules)
             )
-        elif isinstance(dataset, dict):
-            tensors.extend(dict.values(dataset))
         else:
             scope.add(("opaque_map", 0))
     for tensor in tensors:
@@ -331,8 +329,9 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
     A callback is valid only after its window exits and until another overlapping access enters
     or publishes, including read-only or failed accesses and enclosing-window publication.
     Overlap includes shared owners, registered tensors, canonical backing maps, tied-parameter
-    metadata, or native CPU storage. Access through opaque read-only mappings conservatively
-    expires all pending callbacks. An expired callback raises before restoring anything;
+    metadata, or native CPU storage. Read-only mappings outside the supported exact types,
+    including custom dict subclasses, are opaque and conservatively expire all pending callbacks.
+    An expired callback raises before restoring anything;
     a completed callback stays idempotent. Tracking holds weak callbacks and metadata,
     never global tensor/model references.
     CPU tensors sharing live or retained master storage require host snapshots;

@@ -576,10 +576,14 @@ def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(
         )
         for later_mode in ("write", "read_only", "failed")
     ]
-    + [("redirected_dict", "read_only"), ("opaque_userdict", "read_only")],
+    + [
+        ("redirected_dict", "read_only"),
+        ("opaque_userdict", "read_only"),
+        ("external_dict", "read_only"),
+    ],
 )
 def test_weight_access_undo_expires_before_later_overlapping_access(overlap, later_mode):
-    redirected = overlap in ("redirected_dict", "opaque_userdict")
+    redirected = overlap in ("redirected_dict", "opaque_userdict", "external_dict")
     shared_storage = overlap == "shared_storage" or redirected
     first = nn.Linear(4, 4, bias=False)
     original = first.weight.detach().clone()
@@ -613,14 +617,23 @@ def test_weight_access_undo_expires_before_later_overlapping_access(overlap, lat
                 else first_weights["weight"].clone()
             }
         )
-        if (overlap == "independent" or shared_storage) and later_mode == "read_only":
+        if shared_storage and later_mode == "read_only":
 
             class NativeWeights(dict):
                 def get(self, *args, **kwargs):
                     pytest.fail("Scope discovery called a dict-subclass get override")
 
             later_weights = NativeWeights(later_weights)
-            if redirected:
+            if overlap == "external_dict":
+
+                class ExternalWeights(NativeWeights):
+                    def __getitem__(self, key):
+                        return self.tensor
+
+                external = ExternalWeights({"weight": later_weights["weight"].clone()})
+                external.tensor = later_weights["weight"]
+                later_weights = external
+            elif redirected:
 
                 class RedirectedWeights(
                     UserDict if overlap == "opaque_userdict" else NativeWeights

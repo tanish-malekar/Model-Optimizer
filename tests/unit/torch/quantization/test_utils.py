@@ -526,6 +526,23 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
         layer.experts.register_parameter(name, torch.nn.Parameter(weight))
     layer.requires_grad_(False)
     fully_shard(layer, mesh=dp_mesh, ignored_params=set(layer.experts.parameters()))
+    if failure_stage == "ignored_only":
+        originals = dict(layer.experts.named_parameters())
+        before = {name: parameter.to_local().clone() for name, parameter in originals.items()}
+        with (
+            mock.patch.object(
+                torch.distributed, "all_reduce", wraps=torch.distributed.all_reduce
+            ) as collectives,
+            enable_weight_access_and_writeback(layer.experts, layer),
+        ):
+            assert all(
+                layer.experts.get_parameter(name) is value for name, value in originals.items()
+            )
+        assert collectives.call_count == 0
+        for name, parameter in originals.items():
+            assert layer.experts.get_parameter(name) is parameter
+            torch.testing.assert_close(parameter.to_local(), before[name], rtol=0, atol=0)
+        return
     dense_storage = layer.dense.weight.to_local().untyped_storage().data_ptr()
     group_type = type(fully_shard.state(layer)._fsdp_param_group)
     with (
@@ -644,6 +661,7 @@ def _window_leaves_what_fsdp2_does_not_own_job(rank, size, failure_stage):
     "failure_stage",
     [
         "none",
+        "ignored_only",
         "entry",
         "writeback",
         "body_writeback",
@@ -659,12 +677,12 @@ def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_worke
     ignore. The weight-access window gathers FSDP2's parameters only, so it stays sharded: gathering
     it would hand every rank every expert. Each such weight misses the window's kept set, which it
     scans again once, not once per weight."""
-    if failure_stage in ("rank0_entry", "rank0_body_default"):
+    if failure_stage in ("rank0_entry", "rank0_body_default", "ignored_only"):
         # Warm imports before bounding the injected collective-order failure.
         cpu_dist_workers.run(_window_leaves_what_fsdp2_does_not_own_job, "none")
     timeout, grace = cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace
     try:
-        if failure_stage in ("rank0_entry", "rank0_body_default"):
+        if failure_stage in ("rank0_entry", "rank0_body_default", "ignored_only"):
             cpu_dist_workers.job_timeout = 15
             cpu_dist_workers.failure_grace = 2
         cpu_dist_workers.run(_window_leaves_what_fsdp2_does_not_own_job, failure_stage)

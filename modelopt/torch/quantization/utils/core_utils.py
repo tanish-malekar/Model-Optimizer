@@ -599,9 +599,11 @@ def fsdp2_weight_access_and_writeback_context(
     expert-parallel weight ``fully_shard`` was told to ignore, say) stays sharded.
 
     If TP is implemented with DTensor, weights are local tensors of the TP DTensor in this scope.
-    Default writable windows coordinate body failures once before publication so every rank fails
-    and skips writeback. Aliased values may already have changed without rollback.
-    ``rollback=True`` isolates singleton/replicated aliases and coordinates writable staging errors.
+    Default writable windows with owned DTensors coordinate entry validation and body failures in
+    two rounds before publication; failed bodies make every rank fail and skip writeback. Empty
+    default windows skip coordination. Aliased values may already have changed without rollback.
+    ``rollback=True`` always coordinates entry, isolates singleton/replicated aliases, and coordinates
+    writable staging errors.
     Its additional consensus is per parameter: a failure after one gather stops peers before the next
     gather, and writeback preparation must finish on every rank before each scatter.
     Coordination-resource allocation and backend collective failures require job termination.
@@ -633,10 +635,15 @@ def fsdp2_weight_access_and_writeback_context(
     ready = propagating = False
     error = None
 
-    failure_flag = torch.zeros((), dtype=torch.int32, device=fsdp_device_mesh.device_type)
+    failure_flag = None
 
     def synchronize_staging_error(local_error, *, coordinate=rollback):
+        nonlocal failure_flag
         if coordinate:
+            if failure_flag is None:
+                failure_flag = torch.zeros(
+                    (), dtype=torch.int32, device=fsdp_device_mesh.device_type
+                )
             failure_flag.fill_(local_error is not None)
             for dimension in range(fsdp_dim):
                 torch.distributed.all_reduce(
@@ -656,6 +663,7 @@ def fsdp2_weight_access_and_writeback_context(
         elif exc is not error:
             error.add_note(f"FSDP2 weight-access cleanup also failed: {exc!r}")
 
+    gather_params = []
     preflight_error = None
     try:
         if rollback:
@@ -680,11 +688,13 @@ def fsdp2_weight_access_and_writeback_context(
             for parameter in module.parameters()
         ):
             owned = _fsdp2_owned_params(fsdp_module, refresh=True)
-        for parameter in module.parameters():
-            if not isinstance(parameter, torch.distributed.tensor.DTensor) or not _fsdp2_owns(
-                owned, parameter
-            ):
-                continue
+        gather_params = [
+            (name, parameter)
+            for name, parameter in module.named_parameters()
+            if isinstance(parameter, torch.distributed.tensor.DTensor)
+            and _fsdp2_owns(owned, parameter)
+        ]
+        for _, parameter in gather_params:
             mesh = parameter.device_mesh
             if mesh.ndim < fsdp_dim or any(
                 torch.distributed.get_process_group_ranks(mesh.get_group(dimension))
@@ -697,14 +707,11 @@ def fsdp2_weight_access_and_writeback_context(
                 )
     except BaseException as exc:
         preflight_error = exc
-    synchronize_staging_error(preflight_error, coordinate=True)
+    coordinate_window = rollback or bool(gather_params)
+    synchronize_staging_error(preflight_error, coordinate=coordinate_window)
 
     try:
-        for name, param in module.named_parameters():
-            if not isinstance(param, torch.distributed.tensor.DTensor):
-                continue
-            if not _fsdp2_owns(owned, param):
-                continue
+        for name, param in gather_params:
             original_placements = param.placements
             original_device_mesh = param.device_mesh
             if fsdp_dim != original_device_mesh.ndim:
@@ -754,7 +761,7 @@ def fsdp2_weight_access_and_writeback_context(
         error, propagating = exc, True
         raise
     finally:
-        if ready and not rollback:
+        if ready and not rollback and coordinate_window:
             try:
                 synchronize_staging_error(error, coordinate=True)
             except BaseException as exc:
@@ -837,9 +844,9 @@ def enable_weight_access_and_writeback(
             including inside outer materialization scopes. The callback becomes valid after exit
             and expires when overlapping access enters or publishes, including read-only or failed
             access and enclosing publication. Stale undo raises before mutation; successful undo
-            stays idempotent. Opaque read-only offload mappings conservatively expire all pending
-            callbacks. FSDP2, HF TP and ``nullcontext`` yield no rollback callback; callers own
-            restoration.
+            stays idempotent. Custom offload mappings, including ``dict`` subclasses, are opaque
+            and conservatively expire all pending callbacks. FSDP2, HF TP and ``nullcontext`` yield
+            no rollback callback; callers own restoration.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
         context = fsdp2_weight_access_and_writeback_context(
