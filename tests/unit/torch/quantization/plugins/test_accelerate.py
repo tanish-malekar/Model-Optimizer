@@ -563,11 +563,24 @@ def test_weight_access_failed_rollback_can_retry_before_becoming_idempotent(
         torch.testing.assert_close(model.weight, original, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("later_mode", ["write", "read_only", "failed"])
 @pytest.mark.parametrize(
-    "overlap", ["same_owner", "shared_mapping", "shared_storage", "shared_ties", "independent"]
+    ("overlap", "later_mode"),
+    [
+        (overlap, later_mode)
+        for overlap in (
+            "same_owner",
+            "shared_mapping",
+            "shared_storage",
+            "shared_ties",
+            "independent",
+        )
+        for later_mode in ("write", "read_only", "failed")
+    ]
+    + [("redirected_dict", "read_only"), ("opaque_userdict", "read_only")],
 )
 def test_weight_access_undo_expires_before_later_overlapping_access(overlap, later_mode):
+    redirected = overlap in ("redirected_dict", "opaque_userdict")
+    shared_storage = overlap == "shared_storage" or redirected
     first = nn.Linear(4, 4, bias=False)
     original = first.weight.detach().clone()
     first_weights = {"weight": first.weight.detach()}
@@ -596,16 +609,29 @@ def test_weight_access_undo_expires_before_later_overlapping_access(overlap, lat
             if overlap == "shared_mapping"
             else {
                 "weight": first_weights["weight"].view(4, 4)
-                if overlap == "shared_storage"
+                if shared_storage
                 else first_weights["weight"].clone()
             }
         )
-        if overlap == "independent" and later_mode == "read_only":
+        if (overlap == "independent" or shared_storage) and later_mode == "read_only":
 
             class NativeWeights(dict):
-                pass
+                def get(self, *args, **kwargs):
+                    pytest.fail("Scope discovery called a dict-subclass get override")
 
             later_weights = NativeWeights(later_weights)
+            if redirected:
+
+                class RedirectedWeights(
+                    UserDict if overlap == "opaque_userdict" else NativeWeights
+                ):
+                    def __getitem__(self, key):
+                        return super().__getitem__("cpu." + key)
+
+                    def __contains__(self, key):
+                        return super().__contains__("cpu." + key)
+
+                later_weights = RedirectedWeights({"cpu.weight": later_weights["weight"]})
         if overlap == "shared_ties":
             add_hook_to_module(
                 later,
@@ -623,13 +649,19 @@ def test_weight_access_undo_expires_before_later_overlapping_access(overlap, lat
         offload_weight_access(later, writeback=later_mode != "read_only"),
         torch.no_grad(),
     ):
-        if later_mode != "read_only":
+        if shared_storage and later_mode == "read_only":
+            try:
+                with pytest.raises(RuntimeError):
+                    undo()
+            finally:
+                torch.testing.assert_close(later.weight, original + 1, rtol=0, atol=0)
+        if later_mode != "read_only" or redirected:
             later.weight.add_(2)
         if overlap == "shared_ties":
             ties[later.weight.data_ptr()] = {"cpu": later.weight}
         if later_mode == "failed":
             raise RuntimeError("later body failed")
-    expected = original + (1 if later_mode == "read_only" else 3)
+    expected = original + (1 if later_mode == "read_only" and not redirected else 3)
     torch.testing.assert_close(later_weights["weight"], expected, rtol=0, atol=0)
     registry, parameter = later._parameters, later.weight
     backing = later_weights["weight"]
@@ -747,6 +779,23 @@ def test_weight_access_refuses_custom_mapping_before_onload(mapping_mode, writeb
         pytest.fail("Uninspectable mapping yielded")
     assert not onloads and model.weight is parameter and model._parameters is registry
     assert model.weight.is_meta and hook.offload
+
+
+def test_weight_access_dispatches_hookless_composite():
+    model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+    expected = [owner.weight.detach().clone() + 1 for owner in model]
+    for owner in model:
+        cpu_offload(owner, execution_device="cpu")
+    assert not hasattr(model, "_hf_hook")
+    with enable_weight_access_and_writeback(model, model), torch.no_grad():
+        assert all(not owner.weight.is_meta for owner in model)
+        for owner in model:
+            owner.weight.add_(1)
+    assert all(owner.weight.is_meta for owner in model)
+    with enable_weight_access_and_writeback(model, model, writeback=False):
+        for owner, weight in zip(model, expected, strict=True):
+            torch.testing.assert_close(owner.weight, weight, rtol=0, atol=0)
+    assert all(owner.weight.is_meta for owner in model)
 
 
 def test_weight_access_publishes_duplicate_hook_slots_before_parent_reload(monkeypatch):

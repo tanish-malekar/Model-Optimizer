@@ -605,7 +605,7 @@ def fsdp2_weight_access_and_writeback_context(
     Its additional consensus is per parameter: a failure after one gather stops peers before the next
     gather, and writeback preparation must finish on every rank before each scatter.
     Coordination-resource allocation and backend collective failures require job termination.
-    Without rollback, rank-local entry/staging failures also require terminating the job.
+    Without rollback, rank-local gather/staging failures also require terminating the job.
     No undo callback is yielded; callers own restoration of values published before a later failure.
 
     Transactional writable access rejects native-unsharded owners before mutation; call
@@ -613,9 +613,9 @@ def fsdp2_weight_access_and_writeback_context(
     their owning materialization scope remains responsible for publishing edits on exit.
     ``writeback=False`` uses native unshard/reshard, preserving an existing full view. That read-only
     route supplies no staging coordination or undo callback, even with ``rollback=True``.
-    Transactional windows require matching sharding groups for all managed parameters;
+    Writable windows require matching sharding groups for all managed parameters;
     open separate windows for nested units with different rank memberships. This is
-    checked before gathering so staging consensus covers every gather participant.
+    checked and coordinated before gathering so consensus covers every gather participant.
     """
     assert not hasattr(module, "_hf_hook"), "We dont support FSDP2 with HF accelerate hooks"
     fsdp_module = _get_enclosing_fsdp_module(module, root_model, names)
@@ -630,8 +630,6 @@ def fsdp2_weight_access_and_writeback_context(
 
     # Collect all DTensor parameters, replacing them with local replicated copies.
     originals: dict[str, tuple] = {}
-    owned = _fsdp2_owned_params(fsdp_module)
-    refreshed = False
     ready = propagating = False
     error = None
 
@@ -674,36 +672,37 @@ def fsdp2_weight_access_and_writeback_context(
                 raise ValueError(
                     "Writable FSDP2 access requires reshard() before entering the window"
                 )
-            # Check and gather the same membership, including newly created post-forward views.
-            owned, refreshed = _fsdp2_owned_params(fsdp_module, refresh=True), True
-            for parameter in module.parameters():
-                if not isinstance(parameter, torch.distributed.tensor.DTensor) or not _fsdp2_owns(
-                    owned, parameter
-                ):
-                    continue
-                mesh = parameter.device_mesh
-                if mesh.ndim < fsdp_dim or any(
-                    torch.distributed.get_process_group_ranks(mesh.get_group(dimension))
-                    != torch.distributed.get_process_group_ranks(
-                        fsdp_device_mesh.get_group(dimension)
-                    )
-                    for dimension in range(fsdp_dim)
-                ):
-                    raise ValueError(
-                        "Transactional FSDP2 access requires the same sharding mesh; "
-                        "open separate windows for differently sharded nested units"
-                    )
+        # Check and gather the same membership, including newly created post-forward views.
+        owned = _fsdp2_owned_params(fsdp_module, refresh=rollback)
+        if not rollback and any(
+            isinstance(parameter, torch.distributed.tensor.DTensor)
+            and not _fsdp2_owns(owned, parameter)
+            for parameter in module.parameters()
+        ):
+            owned = _fsdp2_owned_params(fsdp_module, refresh=True)
+        for parameter in module.parameters():
+            if not isinstance(parameter, torch.distributed.tensor.DTensor) or not _fsdp2_owns(
+                owned, parameter
+            ):
+                continue
+            mesh = parameter.device_mesh
+            if mesh.ndim < fsdp_dim or any(
+                torch.distributed.get_process_group_ranks(mesh.get_group(dimension))
+                != torch.distributed.get_process_group_ranks(fsdp_device_mesh.get_group(dimension))
+                for dimension in range(fsdp_dim)
+            ):
+                raise ValueError(
+                    "Writable FSDP2 access requires the same sharding mesh; "
+                    "open separate windows for differently sharded nested units"
+                )
     except BaseException as exc:
         preflight_error = exc
-    synchronize_staging_error(preflight_error)
+    synchronize_staging_error(preflight_error, coordinate=True)
 
     try:
         for name, param in module.named_parameters():
             if not isinstance(param, torch.distributed.tensor.DTensor):
                 continue
-            if not _fsdp2_owns(owned, param) and not refreshed:
-                # Once per window: unmanaged expert weights miss the same kept set.
-                owned, refreshed = _fsdp2_owned_params(fsdp_module, refresh=True), True
             if not _fsdp2_owns(owned, param):
                 continue
             original_placements = param.placements
@@ -838,8 +837,9 @@ def enable_weight_access_and_writeback(
             including inside outer materialization scopes. The callback becomes valid after exit
             and expires when overlapping access enters or publishes, including read-only or failed
             access and enclosing publication. Stale undo raises before mutation; successful undo
-            stays idempotent. FSDP2, HF TP and ``nullcontext`` yield no rollback callback; callers
-            own restoration.
+            stays idempotent. Opaque read-only offload mappings conservatively expire all pending
+            callbacks. FSDP2, HF TP and ``nullcontext`` yield no rollback callback; callers own
+            restoration.
     """
     if _get_enclosing_fsdp_module(module, root_model, names) is not None:
         context = fsdp2_weight_access_and_writeback_context(

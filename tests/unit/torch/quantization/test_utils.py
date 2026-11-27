@@ -672,7 +672,7 @@ def test_fsdp2_weight_access_leaves_parameters_fsdp2_does_not_own(cpu_dist_worke
         cpu_dist_workers.job_timeout, cpu_dist_workers.failure_grace = timeout, grace
 
 
-def _transactional_nested_fsdp_mesh_mismatch_job(rank, size):
+def _nested_fsdp_mesh_mismatch_job(rank, size, rollback):
     world = init_device_mesh("cpu", (size,), mesh_dim_names=("dp",))
     singleton = init_device_mesh("cpu", (size, 1), mesh_dim_names=("replicate", "dp"))["dp"]
     model = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 8))
@@ -686,17 +686,18 @@ def _transactional_nested_fsdp_mesh_mismatch_job(rank, size):
     before = {name: value.to_local().clone() for name, value in originals.items()}
     with (
         pytest.raises(ValueError, match="same sharding mesh"),
-        enable_weight_access_and_writeback(model, model, rollback=True),
+        enable_weight_access_and_writeback(model, model, rollback=rollback),
     ):
-        pytest.fail("A transactional window spanning different rank memberships yielded")
+        pytest.fail("A writable window spanning different rank memberships yielded")
     for name, value in originals.items():
         assert model.get_parameter(name) is value
         torch.testing.assert_close(value.to_local(), before[name], rtol=0, atol=0)
     # Accessing each unit on its actual mesh remains supported.
     for owner in (model[0], model[1]):
-        with enable_weight_access_and_writeback(owner, model, rollback=True):
+        with enable_weight_access_and_writeback(owner, model, rollback=rollback):
             assert not isinstance(owner.weight, DTensor)
 
 
-def test_transactional_nested_fsdp_requires_same_sharding_mesh(cpu_dist_workers):
-    cpu_dist_workers.run(_transactional_nested_fsdp_mesh_mismatch_job)
+@pytest.mark.parametrize("rollback", [False, True])
+def test_writable_nested_fsdp_requires_same_sharding_mesh(cpu_dist_workers, rollback):
+    cpu_dist_workers.run(_nested_fsdp_mesh_mismatch_job, rollback)

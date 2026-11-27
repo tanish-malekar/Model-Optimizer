@@ -96,9 +96,13 @@ def _rollback_scope(module, materialized):
             scope.add(("ties", id(hook.tied_params_map)))
         if type(dataset) in (dict, OrderedDict):
             tensors.extend(
-                dataset.get(prefix + name)
+                dict.get(dataset, prefix + name)
                 for name, _ in _managed_tensors(mod, recurse=hook.place_submodules)
             )
+        elif isinstance(dataset, dict):
+            tensors.extend(dict.values(dataset))
+        else:
+            scope.add(("opaque_map", 0))
     for tensor in tensors:
         if isinstance(tensor, torch.Tensor):
             scope.add(("tensor", id(tensor)))
@@ -109,7 +113,11 @@ def _rollback_scope(module, materialized):
 
 def _invalidate_rollbacks(scope):
     for receipt, affected in list(_ROLLBACK_RECEIPTS.items()):
-        if not scope.isdisjoint(affected):
+        if (
+            ("opaque_map", 0) in scope
+            or ("opaque_map", 0) in affected
+            or not scope.isdisjoint(affected)
+        ):
             _ROLLBACK_RECEIPTS.pop(receipt, None)
 
 
@@ -323,7 +331,8 @@ def weight_access_and_writeback_context(module, writeback: bool = True, *, rollb
     A callback is valid only after its window exits and until another overlapping access enters
     or publishes, including read-only or failed accesses and enclosing-window publication.
     Overlap includes shared owners, registered tensors, canonical backing maps, tied-parameter
-    metadata, or native CPU storage. An expired callback raises before restoring anything;
+    metadata, or native CPU storage. Access through opaque read-only mappings conservatively
+    expires all pending callbacks. An expired callback raises before restoring anything;
     a completed callback stays idempotent. Tracking holds weak callbacks and metadata,
     never global tensor/model references.
     CPU tensors sharing live or retained master storage require host snapshots;
